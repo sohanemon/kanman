@@ -1,3 +1,4 @@
+mod composer;
 mod config;
 mod kanata;
 mod kbd;
@@ -19,7 +20,7 @@ use std::time::Duration;
 enum AppCommand {
     /// Create a starter config file without overwriting an existing config.
     Init,
-    /// Generate the Kanata config copy required for key overrides.
+    /// Generate Kanata key-override and composer config files.
     Generate,
     /// List Kanata layers as JSON.
     Layers,
@@ -90,9 +91,12 @@ fn init_config(path: &Path) -> Result<()> {
     const EXAMPLE: &str = r#"# NOTE: Set a fallback layer to avoid retaining an app-specific layer.
 # default_layer = "default"
 #
-# NOTE: Set this only when using per-app key overrides.
+# NOTE: Set this when using key overrides or composer generation.
 # kanata_config = "~/.config/kanata/config.kbd"
-# NOTE: Run `kanman generate` and pass the generated --cfg path to Kanata first.
+# NOTE: Composer input can be one TOML file or a directory of TOML files.
+# If omitted, kanman uses composer/ next to kanata_config when present.
+# composer_source = "~/.config/kanata/composer"
+# NOTE: Run `kanman generate` before starting Kanata.
 #
 # NOTE: Uncomment and customize a rule to enable behavior.
 # [[rules]]
@@ -126,47 +130,122 @@ fn init_config(path: &Path) -> Result<()> {
 
 fn generate_config(path: &Path) -> Result<()> {
     let config = config::ConfigFile::load(path, &[])?;
-    if !config
-        .config()
-        .rules
-        .iter()
-        .any(|rule| !rule.keys.is_empty())
-    {
-        bail!("no rule uses keys; add a [rules.keys.<layer>] table first");
+    let config = config.config();
+    let has_key_overrides = config.rules.iter().any(|rule| !rule.keys.is_empty());
+    let source_path = config.kanata_config.as_deref();
+    let composer_source = resolve_composer_source(config);
+    if !has_key_overrides && composer_source.is_none() {
+        bail!("no key overrides or composer source configured; set composer_source or add [rules.keys.<layer>]");
     }
-    let source_path = config
-        .config()
-        .kanata_config
-        .as_deref()
-        .context("kanata_config is required when a rule uses keys")?;
-    validate_rule_overrides(source_path, &config.config().rules)?;
-    let generated_path = kbd::generated_path(source_path);
-    let previous = match std::fs::read_to_string(&generated_path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "cannot read generated Kanata config {}",
-                    generated_path.display()
-                )
-            });
+    if has_key_overrides {
+        validate_rule_overrides(
+            source_path.context("kanata_config is required when a rule uses keys")?,
+            &config.rules,
+        )?;
+    }
+    if let Some(composer_source) = &composer_source {
+        let changed = update_composer(config, composer_source)?;
+        if changed {
+            let kanata_config =
+                source_path.context("kanata_config is required for composer generation")?;
+            println!(
+                "generated {}",
+                composer::output_path(kanata_config)?.display()
+            );
         }
-    };
-    let previous_sidecar = previous
-        .as_deref()
-        .and_then(|text| kbd::sidecar_dir(&generated_path, text));
-    let include_dir_name = kbd::next_include_dir_name();
-    let rendered = kbd::render_project(source_path, &kbd::Overrides::new(), &include_dir_name)?;
-    let new_sidecar = kbd::write_project(&generated_path, &rendered)?;
-    if let Some(previous_sidecar) = previous_sidecar {
-        if Some(&previous_sidecar) != new_sidecar.as_ref() {
-            if let Err(error) = kbd::cleanup_sidecar(&previous_sidecar) {
-                log::warn!("{error:#}");
+    }
+    if has_key_overrides || composer_source.is_some() {
+        let source_path = source_path.context("kanata_config is required for generated config")?;
+        let generated_path = kbd::generated_path(source_path);
+        let previous = match std::fs::read_to_string(&generated_path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot read generated Kanata config {}",
+                        generated_path.display()
+                    )
+                });
+            }
+        };
+        let previous_sidecar = previous
+            .as_deref()
+            .and_then(|text| kbd::sidecar_dir(&generated_path, text));
+        let include_dir_name = kbd::next_include_dir_name();
+        let rendered = kbd::render_project(source_path, &kbd::Overrides::new(), &include_dir_name)?;
+        let new_sidecar = kbd::write_project(&generated_path, &rendered)?;
+        if let Some(previous_sidecar) = previous_sidecar {
+            if Some(&previous_sidecar) != new_sidecar.as_ref() {
+                if let Err(error) = kbd::cleanup_sidecar(&previous_sidecar) {
+                    log::warn!("{error:#}");
+                }
             }
         }
+        println!("generated {}", generated_path.display());
     }
-    println!("generated {}", generated_path.display());
+    Ok(())
+}
+
+fn resolve_composer_source(config: &config::Config) -> Option<PathBuf> {
+    config.composer_source.clone().or_else(|| {
+        let config_path = config.kanata_config.as_deref()?;
+        let parent = config_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let source = parent.join("composer");
+        source.is_dir().then_some(source)
+    })
+}
+
+fn update_composer(config: &config::Config, source: &Path) -> Result<bool> {
+    let kanata_config = config
+        .kanata_config
+        .as_deref()
+        .context("kanata_config is required for composer generation")?;
+    let output = composer::output_path(kanata_config)?;
+    let Some(update) = composer::generate(source, &output)? else {
+        return Ok(false);
+    };
+    if let Err(error) = validate_generated_composer(kanata_config) {
+        update.rollback().with_context(|| {
+            format!(
+                "composer validation failed and previous output could not be restored: {error:#}"
+            )
+        })?;
+        return Err(error)
+            .context("composer output was rolled back after Kanata validation failed");
+    }
+    Ok(true)
+}
+
+fn validate_generated_composer(kanata_config: &Path) -> Result<()> {
+    let validation_name = kbd::next_include_dir_name();
+    let validation_path = kbd::generated_path(kanata_config)
+        .with_file_name(format!("composer-validation-{validation_name}.kbd"));
+    let rendered = kbd::render_project(kanata_config, &kbd::Overrides::new(), &validation_name)?;
+    let sidecar = kbd::write_project(&validation_path, &rendered)?;
+    let status = Command::new("kanata")
+        .arg("--check")
+        .arg("--cfg")
+        .arg(&validation_path)
+        .status();
+    if let Some(sidecar) = sidecar {
+        if let Err(error) = kbd::cleanup_sidecar(&sidecar) {
+            log::warn!("{error:#}");
+        }
+    }
+    if let Err(error) = std::fs::remove_file(&validation_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("cannot remove temporary composer validation config: {error}");
+        }
+    }
+    let status =
+        status.context("cannot run `kanata --check` to validate generated composer config")?;
+    if !status.success() {
+        bail!("kanata --check failed with {status}");
+    }
     Ok(())
 }
 
@@ -182,13 +261,16 @@ fn ensure_generated(
     config: &config::Config,
     generated: &mut Option<kbd::GeneratedConfig>,
 ) -> Result<()> {
-    if generated.is_some() || !config.rules.iter().any(|rule| !rule.keys.is_empty()) {
+    if generated.is_some()
+        || (!config.rules.iter().any(|rule| !rule.keys.is_empty())
+            && resolve_composer_source(config).is_none())
+    {
         return Ok(());
     }
     let source_path = config
         .kanata_config
         .as_deref()
-        .context("kanata_config is required when a rule uses keys")?;
+        .context("kanata_config is required for generated config")?;
     let manager = kbd::GeneratedConfig::open(source_path)?;
     validate_rule_overrides(source_path, &config.rules)?;
     *generated = Some(manager);
@@ -198,6 +280,23 @@ fn ensure_generated(
 fn ensure_generated_or_log(config: &config::Config, generated: &mut Option<kbd::GeneratedConfig>) {
     if let Err(error) = ensure_generated(config, generated) {
         log::error!("cannot prepare key overrides: {error:#}");
+    }
+}
+
+fn ensure_composer(config: &config::Config) -> Result<bool> {
+    let Some(source) = resolve_composer_source(config) else {
+        return Ok(false);
+    };
+    update_composer(config, &source)
+}
+
+fn ensure_composer_or_log(config: &config::Config) -> bool {
+    match ensure_composer(config) {
+        Ok(changed) => changed,
+        Err(error) => {
+            log::error!("composer generation failed; keeping previous output: {error:#}");
+            false
+        }
     }
 }
 
@@ -217,7 +316,7 @@ fn run_cmd(cmd: String) {
 fn focus_window(
     win: wm::Window,
     config: &config::Config,
-    config_path: &Path,
+    force_reload: bool,
     mut generated: Option<&mut kbd::GeneratedConfig>,
     kanata: &mut Kanata,
     last_window: &mut Option<wm::Window>,
@@ -233,25 +332,20 @@ fn focus_window(
             }
         }
         let mut did_reload = false;
-        let layer_before_reload = if generated.is_some() {
+        let layer_before_reload = if generated.is_some() || force_reload {
             Some(kanata.current_layer_name()?)
         } else {
             None
         };
         let key_source_path = config
             .kanata_config
-            .clone()
-            .or_else(|| {
-                generated
-                    .as_ref()
-                    .map(|generated| generated.source_path().to_owned())
-            })
-            .unwrap_or_else(|| config_path.to_owned());
+            .as_deref()
+            .context("kanata_config is required for key override reloads")?;
         if let Some(generated) = generated.as_mut() {
             let overrides = found
                 .map(|index| config.rules[index].keys.clone())
                 .unwrap_or_default();
-            match generated.apply(&key_source_path, &overrides, false, |file_reload, path| {
+            match generated.apply(key_source_path, &overrides, false, |file_reload, path| {
                 if file_reload {
                     kanata.reload_file(path)
                 } else {
@@ -263,6 +357,14 @@ fn focus_window(
                     log::error!("key override update failed; keeping last good config: {error:#}")
                 }
             }
+        } else if force_reload {
+            kanata.reload_file(
+                config
+                    .kanata_config
+                    .as_deref()
+                    .context("kanata_config is required to reload Kanata config")?,
+            )?;
+            did_reload = true;
         }
         if did_reload {
             let restore_layer = found
@@ -313,10 +415,13 @@ fn key_config_paths(
     config: &config::Config,
     generated: Option<&kbd::GeneratedConfig>,
 ) -> Vec<PathBuf> {
-    let source_path = if config.rules.iter().any(|rule| !rule.keys.is_empty()) {
+    let source_path = if config.rules.iter().any(|rule| !rule.keys.is_empty())
+        || generated.is_some()
+        || resolve_composer_source(config).is_some()
+    {
         config.kanata_config.as_deref()
     } else {
-        generated.map(kbd::GeneratedConfig::source_path)
+        None
     };
     let Some(source_path) = source_path else {
         return Vec::new();
@@ -358,6 +463,7 @@ enum AppEvent {
     Window(wm::Window),
     ConfigChanged,
     KanataConfigChanged,
+    ComposerSourceChanged,
     ConfigWatchError(String),
     ListenerStopped,
 }
@@ -373,12 +479,30 @@ fn config_event_matches(event: &notify::Event, target: Option<&OsStr>) -> bool {
         })
 }
 
+fn composer_event_matches(event: &notify::Event, source: Option<&Path>) -> bool {
+    if event.need_rescan() || event.paths.is_empty() {
+        return true;
+    }
+    let Some(source) = source else {
+        return false;
+    };
+    event.paths.iter().any(|path| {
+        if source.is_dir() {
+            path.parent() == Some(source) && path.extension().is_some_and(|ext| ext == "toml")
+        } else {
+            path.file_name() == source.file_name() && path.parent() == source.parent()
+        }
+    })
+}
+
 fn watch_config(
     path: &Path,
     kanata_paths: &[PathBuf],
+    composer_source: Option<&Path>,
     tx: mpsc::Sender<AppEvent>,
 ) -> Result<RecommendedWatcher> {
     let target = path.file_name().map(ToOwned::to_owned);
+    let composer_source = composer_source.map(Path::to_owned);
     let kanata_targets = kanata_paths
         .iter()
         .filter_map(|path| path.file_name().map(ToOwned::to_owned))
@@ -388,14 +512,17 @@ fn watch_config(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_owned()];
-    for kanata_path in kanata_paths {
-        let parent = kanata_path
+    for watched_path in kanata_paths.iter().chain(composer_source.iter()) {
+        let parent = watched_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_owned();
         if !parents.contains(&parent) {
             parents.push(parent);
+        }
+        if composer_source.as_deref() == Some(watched_path) && watched_path.is_dir() {
+            parents.push(watched_path.to_owned());
         }
     }
     // NOTE: Exclude access events so reading the config cannot retrigger a reload.
@@ -416,6 +543,9 @@ fn watch_config(
                     })
                 {
                     let _ = tx.send(AppEvent::KanataConfigChanged);
+                }
+                if composer_event_matches(&event, composer_source.as_deref()) {
+                    let _ = tx.send(AppEvent::ComposerSourceChanged);
                 }
             }
             Err(error) => {
@@ -471,6 +601,7 @@ fn run() -> Result<()> {
             let mut loaded = config::ConfigFile::load(&path, &layers)?;
             let mut generated = None;
             ensure_generated(loaded.config(), &mut generated)?;
+            let composer_changed = ensure_composer_or_log(loaded.config());
             let initial_window = wm.active_window()?;
             if let Some(generated) = &mut generated {
                 let previous_layer = kanata.current_layer_name()?;
@@ -505,6 +636,21 @@ fn run() -> Result<()> {
                         );
                     }
                 }
+            } else if composer_changed {
+                let source_path = loaded
+                    .config()
+                    .kanata_config
+                    .as_deref()
+                    .context("kanata_config is required for composer generation")?;
+                let previous_layer = kanata.current_layer_name()?;
+                if let Err(error) = kanata
+                    .reload_file(source_path)
+                    .and_then(|()| kanata.change_layer(&previous_layer))
+                {
+                    log::error!(
+                        "initial composer reload failed; keeping Kanman running: {error:#}"
+                    );
+                }
             }
             println!("kanman: watching window focus (press Ctrl+C to stop)");
             let (tx, rx) = mpsc::channel::<AppEvent>();
@@ -523,6 +669,7 @@ fn run() -> Result<()> {
             let mut watcher = watch_config(
                 &path,
                 &key_config_paths(loaded.config(), generated.as_ref()),
+                resolve_composer_source(loaded.config()).as_deref(),
                 tx.clone(),
             )?;
             let mut last_window: Option<wm::Window> = None;
@@ -532,7 +679,7 @@ fn run() -> Result<()> {
             focus_window(
                 initial_window,
                 loaded.config(),
-                &path,
+                false,
                 generated.as_mut(),
                 &mut kanata,
                 &mut last_window,
@@ -567,11 +714,13 @@ fn run() -> Result<()> {
                                 last_reload_error = None;
                                 log::info!("config reloaded: {}", path.display());
                                 ensure_generated_or_log(loaded.config(), &mut generated);
+                                let composer_changed = ensure_composer_or_log(loaded.config());
                                 let _previous_watcher = std::mem::replace(
                                     &mut watcher,
                                     watch_config(
                                         &path,
                                         &key_config_paths(loaded.config(), generated.as_ref()),
+                                        resolve_composer_source(loaded.config()).as_deref(),
                                         tx.clone(),
                                     )?,
                                 );
@@ -580,7 +729,7 @@ fn run() -> Result<()> {
                                     focus_window(
                                         win,
                                         loaded.config(),
-                                        &path,
+                                        composer_changed,
                                         generated.as_mut(),
                                         &mut kanata,
                                         &mut last_window,
@@ -599,6 +748,21 @@ fn run() -> Result<()> {
                             }
                         }
                     }
+                    AppEvent::ComposerSourceChanged => {
+                        if ensure_composer_or_log(loaded.config()) {
+                            if let Some(win) = last_window.clone() {
+                                focus_window(
+                                    win,
+                                    loaded.config(),
+                                    true,
+                                    generated.as_mut(),
+                                    &mut kanata,
+                                    &mut last_window,
+                                    &mut last_rule,
+                                );
+                            }
+                        }
+                    }
                     AppEvent::KanataConfigChanged => {
                         ensure_generated_or_log(loaded.config(), &mut generated);
                         let _previous_watcher = std::mem::replace(
@@ -606,6 +770,7 @@ fn run() -> Result<()> {
                             watch_config(
                                 &path,
                                 &key_config_paths(loaded.config(), generated.as_ref()),
+                                resolve_composer_source(loaded.config()).as_deref(),
                                 tx.clone(),
                             )?,
                         );
@@ -613,7 +778,7 @@ fn run() -> Result<()> {
                             focus_window(
                                 win,
                                 loaded.config(),
-                                &path,
+                                true,
                                 generated.as_mut(),
                                 &mut kanata,
                                 &mut last_window,
@@ -629,7 +794,7 @@ fn run() -> Result<()> {
                         focus_window(
                             win,
                             loaded.config(),
-                            &path,
+                            false,
                             generated.as_mut(),
                             &mut kanata,
                             &mut last_window,
@@ -691,13 +856,46 @@ mod tests {
     }
 
     #[test]
+    fn composer_events_match_configured_file_or_top_level_toml() {
+        let file = Path::new("/tmp/composer/one.toml");
+        assert!(composer_event_matches(
+            &notify_event(&["/tmp/composer/one.toml"]),
+            Some(file)
+        ));
+        assert!(!composer_event_matches(
+            &notify_event(&["/tmp/composer/two.toml"]),
+            Some(file)
+        ));
+        let root =
+            std::env::temp_dir().join(format!("kanman-composer-watch-{}", std::process::id()));
+        let dir = root.join("sources");
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("one.toml");
+        let notes = dir.join("notes.txt");
+        let nested = dir.join("nested/one.toml");
+        assert!(composer_event_matches(
+            &notify_event(&[one.to_str().unwrap()]),
+            Some(&dir)
+        ));
+        assert!(!composer_event_matches(
+            &notify_event(&[notes.to_str().unwrap()]),
+            Some(&dir)
+        ));
+        assert!(!composer_event_matches(
+            &notify_event(&[nested.to_str().unwrap()]),
+            Some(&dir)
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn config_watcher_notifies_on_save() {
         let dir = std::env::temp_dir().join(format!("kanman-watch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("kanman.toml");
         std::fs::write(&path, "default_layer = \"base\"\n").unwrap();
         let (tx, rx) = mpsc::channel();
-        let _watcher = watch_config(&path, &[], tx).unwrap();
+        let _watcher = watch_config(&path, &[], None, tx).unwrap();
 
         std::fs::write(&path, "default_layer = \"web\"\n").unwrap();
         assert!(matches!(
@@ -717,7 +915,7 @@ mod tests {
         std::fs::write(&path, "stub").unwrap();
         std::fs::write(&included_path, "(deflayermap (vim) h left)\n").unwrap();
         let (tx, rx) = mpsc::channel();
-        let _watcher = watch_config(&path, std::slice::from_ref(&included_path), tx).unwrap();
+        let _watcher = watch_config(&path, std::slice::from_ref(&included_path), None, tx).unwrap();
 
         std::fs::write(&included_path, "(deflayermap (vim) h right)\n").unwrap();
         assert!(matches!(

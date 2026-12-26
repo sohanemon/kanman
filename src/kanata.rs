@@ -287,7 +287,7 @@ mod tests {
                     path,
                     wait: Some(true),
                     ..
-                } if path == "/tmp/kanman.generated.kbd"
+                } if path == "/tmp/kanman.gen.kbd"
             ));
             let mut stream = stream;
             stream
@@ -296,7 +296,7 @@ mod tests {
         });
         let mut kanata = Kanata::new(addr);
         kanata
-            .reload_file(std::path::Path::new("/tmp/kanman.generated.kbd"))
+            .reload_file(std::path::Path::new("/tmp/kanman.gen.kbd"))
             .unwrap();
         server.join().unwrap();
     }

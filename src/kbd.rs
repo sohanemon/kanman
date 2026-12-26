@@ -365,11 +365,25 @@ pub fn render_project(
     let mut include_files = Vec::new();
     let mut replacements = BTreeMap::new();
     let mut seen_paths = std::collections::BTreeSet::new();
+    let config_dir = source_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let legacy_composer_index = config_dir.join("composer/index.kbd");
+    let legacy_composer_output = config_dir.join("composer/generated.kbd");
 
     for form in &root_forms {
         let Some(include_path) = include_path(&root_source, form, source_path)? else {
             continue;
         };
+        if include_path == legacy_composer_index && !include_path.exists() {
+            replacements.insert(form.start, String::new());
+            continue;
+        }
+        if include_path == legacy_composer_output {
+            replacements.insert(form.start, "(include \"composer.gen.kbd\")".to_owned());
+            continue;
+        }
         if !include_path.exists() {
             continue;
         }
@@ -452,13 +466,8 @@ pub fn render_project(
         output_includes.push((output_name, patched));
     }
 
-    let include_dir = (!output_includes.is_empty()).then(|| {
-        source_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join(include_dir_name)
-    });
+    let include_dir =
+        (!output_includes.is_empty()).then(|| generated_dir(source_path).join(include_dir_name));
     Ok(RenderedConfig {
         root,
         includes: output_includes,
@@ -485,12 +494,16 @@ fn render(source: &str, overrides: &Overrides) -> Result<String> {
     patch_source(source, overrides, "main Kanata file")
 }
 
-pub fn generated_path(source: &Path) -> PathBuf {
+fn generated_dir(source: &Path) -> PathBuf {
     source
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-        .join("kanman.generated.kbd")
+        .join(".kanman")
+}
+
+pub fn generated_path(source: &Path) -> PathBuf {
+    generated_dir(source).join("kanman.gen.kbd")
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -515,6 +528,12 @@ pub fn write_project(path: &Path, rendered: &RenderedConfig) -> Result<Option<Pa
             .file_name()
             .context("include directory has no name")?;
         let temp_dir = parent.join(format!(".{}.tmp", directory_name.to_string_lossy()));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "cannot create generated include directory {}",
+                parent.display()
+            )
+        })?;
         std::fs::create_dir(&temp_dir).with_context(|| {
             format!(
                 "cannot create temporary generated include directory {}",
@@ -605,10 +624,6 @@ pub struct GeneratedConfig {
 }
 
 impl GeneratedConfig {
-    pub fn source_path(&self) -> &Path {
-        &self.source_path
-    }
-
     pub fn open(source_path: &Path) -> Result<Self> {
         let source_files =
             render_project(source_path, &Overrides::new(), &next_include_dir_name())?.source_files;
@@ -721,6 +736,12 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "cannot create generated config directory {}",
+            parent.display()
+        )
+    })?;
     let file_name = path
         .file_name()
         .context("generated Kanata path has no file name")?;
@@ -827,7 +848,7 @@ mod tests {
             std::fs::read_to_string(&included_path).unwrap(),
             original_include
         );
-        let generated_path = dir.join("kanman.generated.kbd");
+        let generated_path = dir.join(".kanman/kanman.gen.kbd");
         let sidecar = write_project(&generated_path, &rendered).unwrap();
         let checked = std::process::Command::new("kanata")
             .args(["--check", "--cfg"])
@@ -843,6 +864,36 @@ mod tests {
         if let Some(sidecar) = sidecar {
             cleanup_sidecar(&sidecar).unwrap();
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn redirects_legacy_composer_include_to_generated_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("kanman-composer-include-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("config.kbd");
+        std::fs::write(&source_path, "(include composer/generated.kbd)\n").unwrap();
+        let rendered =
+            render_project(&source_path, &Overrides::new(), ".kanman-validation").unwrap();
+        assert!(rendered.root.contains("(include \"composer.gen.kbd\")"));
+        assert!(rendered.includes.is_empty());
+        assert_eq!(
+            generated_path(&source_path),
+            dir.join(".kanman/kanman.gen.kbd")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn omits_missing_legacy_composer_index_include() {
+        let dir = std::env::temp_dir().join(format!("kanman-missing-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("config.kbd");
+        std::fs::write(&source_path, "(include composer/index.kbd)\n").unwrap();
+        let rendered =
+            render_project(&source_path, &Overrides::new(), ".kanman-validation").unwrap();
+        assert!(!rendered.root.contains("include composer/index.kbd"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -946,6 +997,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let source_path = dir.join("config.kbd");
         let generated = generated_path(&source_path);
+        std::fs::create_dir_all(generated.parent().unwrap()).unwrap();
         std::fs::write(&source_path, "(deflayermap (base) a b)\n").unwrap();
         std::fs::write(&generated, "stale override\\n").unwrap();
         let mut manager = GeneratedConfig::open(&source_path).unwrap();
@@ -970,6 +1022,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let source_path = dir.join("config.kbd");
         let generated = generated_path(&source_path);
+        std::fs::create_dir_all(generated.parent().unwrap()).unwrap();
         std::fs::write(&source_path, "(deflayermap (base) a b)\n").unwrap();
         std::fs::write(&generated, "previous config\n").unwrap();
         let mut manager = GeneratedConfig::open(&source_path).unwrap();

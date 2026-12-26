@@ -34,7 +34,7 @@ Kanman reads one configuration file. Without `--config`, it uses the first exist
 2. `$XDG_CONFIG_HOME/kanman/kanman.toml`
 3. `$XDG_CONFIG_HOME/kanman/config.toml`
 
-If `XDG_CONFIG_HOME` is unset or empty, `~/.config` is used instead. If no config exists, normal startup exits with an error that suggests running `kanman init`. Run `kanman init` to create a starter file at the first path in the list; it will not overwrite an existing config. Use `kanman --config PATH init` to choose another path. The generated example rule is commented out, so it has no effect until enabled. Run `kanman generate` after enabling key overrides to create the required generated Kanata file.
+If `XDG_CONFIG_HOME` is unset or empty, `~/.config` is used instead. If no config exists, normal startup exits with an error that suggests running `kanman init`. Run `kanman init` to create a starter file at the first path in the list; it will not overwrite an existing config. Use `kanman --config PATH init` to choose another path. The generated example rule is commented out, so it has no effect until enabled. Run `kanman generate` to create the key-override config and, when a composer source is configured or discovered, the composer output.
 
 While watching, kanman uses filesystem notifications to detect config changes without polling. Saving a valid config reloads it after a short debounce and immediately reapplies it to the currently focused window. If the saved config is invalid or unreadable, kanman logs the error and keeps the previous valid config.
 
@@ -65,12 +65,14 @@ Available fields:
 | `on_enter` | table | Actions to run when this rule becomes active. Supports `cmd` and `fake_key`. |
 | `on_leave` | table | Actions to run when this rule stops matching. Supports `cmd` and `fake_key`. |
 | `keys.<layer>` | table | Kanata key-to-action overrides for this rule and layer. Values are raw Kanata actions. |
+| `kanata_config` | path | Main Kanata `.kbd` file. Required when using key overrides or composer generation. |
+| `composer_source` | path | Optional composer TOML file or directory. If omitted, Kanman discovers `composer/` next to `kanata_config` when it exists. |
 
 Each rule must set at least one field. Unknown fields and blank strings are rejected. Action tables must contain `cmd` or `fake_key`; fake-key actions are `Press`, `Release`, `Tap`, or `Toggle` (case-insensitive). Commands run through `sh -c`; only use config files you trust. `on_leave` runs when focus moves to a different rule or to no matching rule; it does not run for title changes that keep the same rule active.
 
 ## Per-app key overrides
 
-A rule can override selected keys while it matches. Other mappings in each targeted `deflayermap` stay unchanged. Kanman writes a separate `kanman.generated.kbd`; it never edits the source `.kbd` file. `kanata_config` is required only when a rule uses `keys`; `~` expands to `$HOME`. Both inline dotted keys and nested tables work:
+A rule can override selected keys while it matches. Other mappings in each targeted `deflayermap` stay unchanged. Kanman writes generated files under `.kanman/` beside the main config (`kanman.gen.kbd`, `composer.gen.kbd`, and any generated include copies); it never edits the source `.kbd` file. `kanata_config` is required when key overrides or composer generation are configured; `~` expands to `$HOME`. Both inline dotted keys and nested tables work:
 
 ```toml
 kanata_config = "~/.config/kanata/config.kbd"
@@ -90,15 +92,17 @@ Only `deflayermap` blocks are supported. They can be in the main `.kbd` file or 
 
 The generated config is the patched root file plus those generated include copies—not a key-action overlay snippet. Adding a separate include with only changed keys would define the same `deflayermap` twice; Kanata rejects that with a duplicate-layer error.
 
-Generate the file before starting Kanata. Kanata loads only the first `--cfg` path at startup; later paths are not merged. Put the generated copy first so it is active immediately:
+Generate files before starting Kanata. Kanata loads only the first `--cfg` path at startup; later paths are not merged. The generated root config handles both key overrides and composer, so start it first:
 
 ```sh
 kanman generate
-kanata --cfg ~/.config/kanata/kanman.generated.kbd --cfg ~/.config/kanata/config.kbd
+kanata --cfg ~/.config/kanata/.kanman/kanman.gen.kbd --cfg ~/.config/kanata/config.kbd
 kanman
 ```
 
-On startup kanman uses `ReloadFile` to activate the generated file. Later override, main `.kbd`, or direct-include changes are applied with a waited reload, and kanman restores the active rule's layer and held `on_enter` fake key. Reloads occur only when the effective key overrides or source `.kbd` contents change. Invalid patches or failed reloads are logged; the previous generated config is restored. Nested includes and non-`deflayermap` formats are not supported.
+On startup Kanman uses `ReloadFile` to activate `.kanman/kanman.gen.kbd`. Later override, main `.kbd`, or direct-include changes are applied with a waited reload, and Kanman restores the active rule's layer and held `on_enter` fake key. Composer source changes regenerate `.kanman/composer.gen.kbd`, validate the generated root config with `kanata --check`, and reload the active config. Reloads occur only when effective key overrides or source contents change. Invalid patches or failed reloads are logged; the previous generated files are restored. Nested Kanata includes and non-`deflayermap` key overrides are not supported.
+
+`composer_source` in `kanman.toml` accepts either one `.toml` file or a directory whose top-level `.toml` files are processed in sorted filename order. Without that setting, Kanman uses `composer/` beside `kanata_config` if the directory exists. The generated composer file is written to `.kanman/composer.gen.kbd`; it includes Kanman's private `_seq` template before the generated entries.
 
 ## Kanata setup
 
@@ -111,7 +115,7 @@ Usage: kanman [OPTIONS] [COMMAND]
 
 Commands:
   init                      Create a starter config without overwriting an existing config
-  generate                  Generate the Kanata config copy required for key overrides
+  generate                  Generate key-override and composer config files
   layers                    List Kanata layers as JSON
   layer [NAME]              Show the current layer, or switch to NAME
   info                      Show details for the current layer
@@ -139,7 +143,7 @@ kanman window --delay 3 # show the focused window after three seconds
 kanman info             # show current layer details
 kanman layers           # list layers as JSON
 kanman init             # create the starter config
-kanman generate         # create kanman.generated.kbd for key overrides
+kanman generate         # generate key overrides and configured/discovered composer output
 ```
 
 ## Behavior notes

@@ -12,6 +12,7 @@ use crate::wm::Window;
 struct RawConfig {
     default_layer: Option<String>,
     kanata_config: Option<PathBuf>,
+    composer_source: Option<PathBuf>,
     #[serde(default)]
     rules: Vec<RawRule>,
 }
@@ -38,6 +39,7 @@ pub struct Actions {
 pub struct Config {
     pub default_layer: Option<String>,
     pub kanata_config: Option<PathBuf>,
+    pub composer_source: Option<PathBuf>,
     pub rules: Vec<Rule>,
 }
 
@@ -79,8 +81,9 @@ pub fn parse(text: &str, layers: &[String]) -> Result<Config> {
     }
     let has_key_overrides = raw.rules.iter().any(|rule| !rule.keys.is_empty());
     let kanata_config = raw.kanata_config.map(expand_home).transpose()?;
-    if has_key_overrides && kanata_config.is_none() {
-        bail!("kanata_config is required when a rule uses keys");
+    let composer_source = raw.composer_source.map(expand_home).transpose()?;
+    if (has_key_overrides || composer_source.is_some()) && kanata_config.is_none() {
+        bail!("kanata_config is required when using key overrides or composer generation");
     }
     let rules = raw
         .rules
@@ -91,6 +94,7 @@ pub fn parse(text: &str, layers: &[String]) -> Result<Config> {
     Ok(Config {
         default_layer: raw.default_layer,
         kanata_config,
+        composer_source,
         rules,
     })
 }
@@ -164,7 +168,7 @@ fn validate_actions(actions: &Actions) -> Result<()> {
     Ok(())
 }
 
-fn expand_home(path: PathBuf) -> Result<PathBuf> {
+pub fn expand_home(path: PathBuf) -> Result<PathBuf> {
     if path == Path::new("~") {
         return std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -327,6 +331,23 @@ keys.vim = { h = "left" }
             &[],
         )
         .is_err());
+    }
+
+    #[test]
+    fn composer_source_accepts_a_file_or_directory_path_and_requires_kanata_config() {
+        let config = parse(
+            r#"kanata_config = "~/.config/kanata/config.kbd"
+composer_source = "~/.config/kanata/composer"
+"#,
+            &[],
+        )
+        .unwrap();
+        assert!(config
+            .composer_source
+            .as_ref()
+            .unwrap()
+            .ends_with(".config/kanata/composer"));
+        assert!(parse("composer_source = \"sources.toml\"\\n", &[]).is_err());
     }
 
     #[test]
