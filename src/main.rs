@@ -1,6 +1,7 @@
 mod composer;
 mod config;
 mod kanata;
+mod kanata_process;
 mod kbd;
 mod wm;
 
@@ -91,12 +92,12 @@ fn init_config(path: &Path) -> Result<()> {
     const EXAMPLE: &str = r#"# NOTE: Set a fallback layer to avoid retaining an app-specific layer.
 # default_layer = "default"
 #
-# NOTE: Set this when using key overrides or composer generation.
-# kanata_config = "~/.config/kanata/config.kbd"
+# NOTE: Change this if your Kanata config is stored elsewhere.
+kanata_config = "~/.config/kanata/config.kbd"
 # NOTE: Composer input can be one TOML file or a directory of TOML files.
 # If omitted, kanman uses composer/ next to kanata_config when present.
 # composer_source = "~/.config/kanata/composer"
-# NOTE: Run `kanman generate` before starting Kanata.
+# NOTE: Run `kanman` to generate files and start Kanata. `kanman generate` only generates files.
 #
 # NOTE: Uncomment and customize a rule to enable behavior.
 # [[rules]]
@@ -126,6 +127,30 @@ fn init_config(path: &Path) -> Result<()> {
         .with_context(|| format!("cannot write config {}", path.display()))?;
     println!("initialized config {}", path.display());
     Ok(())
+}
+
+fn start_kanata_for_config(
+    path: &Path,
+    port: SocketAddr,
+    client: &mut Kanata,
+) -> Result<(kanata_process::RunningKanata, Kanata)> {
+    let startup = config::ConfigFile::load(path, &[])?;
+    let config = startup.config();
+    let kanata_config = config
+        .kanata_config
+        .as_deref()
+        .context("kanata_config is required to start Kanata")?;
+    if let Ok(layers) = client.layer_names() {
+        config::ConfigFile::load(path, &layers)?;
+    }
+    let has_generated = config.rules.iter().any(|rule| !rule.keys.is_empty())
+        || resolve_composer_source(config).is_some();
+    if has_generated {
+        generate_config(path)?;
+    }
+    let generated = has_generated.then(|| kbd::generated_path(kanata_config));
+
+    kanata_process::restart(kanata_config, generated.as_deref(), port)
 }
 
 fn generate_config(path: &Path) -> Result<()> {
@@ -173,7 +198,12 @@ fn generate_config(path: &Path) -> Result<()> {
             .as_deref()
             .and_then(|text| kbd::sidecar_dir(&generated_path, text));
         let include_dir_name = kbd::next_include_dir_name();
-        let rendered = kbd::render_project(source_path, &kbd::Overrides::new(), &include_dir_name)?;
+        let rendered = kbd::render_project_with_composer(
+            source_path,
+            &kbd::Overrides::new(),
+            &include_dir_name,
+            composer_source.is_some(),
+        )?;
         let new_sidecar = kbd::write_project(&generated_path, &rendered)?;
         if let Some(previous_sidecar) = previous_sidecar {
             if Some(&previous_sidecar) != new_sidecar.as_ref() {
@@ -224,7 +254,12 @@ fn validate_generated_composer(kanata_config: &Path) -> Result<()> {
     let validation_name = kbd::next_include_dir_name();
     let validation_path = kbd::generated_path(kanata_config)
         .with_file_name(format!("composer-validation-{validation_name}.kbd"));
-    let rendered = kbd::render_project(kanata_config, &kbd::Overrides::new(), &validation_name)?;
+    let rendered = kbd::render_project_with_composer(
+        kanata_config,
+        &kbd::Overrides::new(),
+        &validation_name,
+        true,
+    )?;
     let sidecar = kbd::write_project(&validation_path, &rendered)?;
     let status = Command::new("kanata")
         .arg("--check")
@@ -271,7 +306,8 @@ fn ensure_generated(
         .kanata_config
         .as_deref()
         .context("kanata_config is required for generated config")?;
-    let manager = kbd::GeneratedConfig::open(source_path)?;
+    let manager =
+        kbd::GeneratedConfig::open(source_path, resolve_composer_source(config).is_some())?;
     validate_rule_overrides(source_path, &config.rules)?;
     *generated = Some(manager);
     Ok(())
@@ -345,13 +381,20 @@ fn focus_window(
             let overrides = found
                 .map(|index| config.rules[index].keys.clone())
                 .unwrap_or_default();
-            match generated.apply(key_source_path, &overrides, false, |file_reload, path| {
-                if file_reload {
-                    kanata.reload_file(path)
-                } else {
-                    kanata.reload_current()
-                }
-            }) {
+            let include_composer = resolve_composer_source(config).is_some();
+            match generated.apply(
+                key_source_path,
+                &overrides,
+                include_composer,
+                force_reload,
+                |file_reload, path| {
+                    if file_reload {
+                        kanata.reload_file(path)
+                    } else {
+                        kanata.reload_current()
+                    }
+                },
+            ) {
                 Ok(reloaded) => did_reload = reloaded,
                 Err(error) => {
                     log::error!("key override update failed; keeping last good config: {error:#}")
@@ -597,6 +640,8 @@ fn run() -> Result<()> {
         None => {
             let wm = wm::Wm::detect()?;
             let path = args.config.unwrap_or_else(default_config);
+            let (_running_kanata, mut kanata) =
+                start_kanata_for_config(&path, args.port, &mut kanata)?;
             let layers = kanata.layer_names()?;
             let mut loaded = config::ConfigFile::load(&path, &layers)?;
             let mut generated = None;
@@ -609,6 +654,7 @@ fn run() -> Result<()> {
                 let overrides = initial_rule
                     .map(|index| loaded.config().rules[index].keys.clone())
                     .unwrap_or_default();
+                let include_composer = resolve_composer_source(loaded.config()).is_some();
                 if let Err(error) = generated.apply(
                     loaded
                         .config()
@@ -616,6 +662,7 @@ fn run() -> Result<()> {
                         .as_deref()
                         .context("kanata_config is required when a rule uses keys")?,
                     &overrides,
+                    include_composer,
                     true,
                     |_, path| kanata.reload_file(path),
                 ) {

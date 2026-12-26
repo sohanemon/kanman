@@ -358,6 +358,15 @@ pub fn render_project(
     overrides: &Overrides,
     include_dir_name: &str,
 ) -> Result<RenderedConfig> {
+    render_project_with_composer(source_path, overrides, include_dir_name, false)
+}
+
+pub fn render_project_with_composer(
+    source_path: &Path,
+    overrides: &Overrides,
+    include_dir_name: &str,
+    include_composer: bool,
+) -> Result<RenderedConfig> {
     let root_source = std::fs::read_to_string(source_path)
         .with_context(|| format!("cannot read Kanata config {}", source_path.display()))?;
     let root_forms = parse_all(&root_source).context("cannot parse main Kanata config")?;
@@ -371,6 +380,7 @@ pub fn render_project(
         .unwrap_or_else(|| Path::new("."));
     let legacy_composer_index = config_dir.join("composer/index.kbd");
     let legacy_composer_output = config_dir.join("composer/generated.kbd");
+    let mut has_composer_include = false;
 
     for form in &root_forms {
         let Some(include_path) = include_path(&root_source, form, source_path)? else {
@@ -381,6 +391,7 @@ pub fn render_project(
             continue;
         }
         if include_path == legacy_composer_output {
+            has_composer_include = true;
             replacements.insert(form.start, "(include \"composer.gen.kbd\")".to_owned());
             continue;
         }
@@ -450,7 +461,13 @@ pub fn render_project(
         overrides_by_file[*owner].insert(layer.clone(), keys.clone());
     }
 
-    let rewritten_root = rewrite_includes(&root_source, &replacements)?;
+    let mut rewritten_root = rewrite_includes(&root_source, &replacements)?;
+    if include_composer && !has_composer_include {
+        if !rewritten_root.ends_with('\n') {
+            rewritten_root.push('\n');
+        }
+        rewritten_root.push_str("(include \"composer.gen.kbd\")\n");
+    }
     let root = patch_source(
         &rewritten_root,
         &overrides_by_file[0],
@@ -619,14 +636,20 @@ pub struct GeneratedConfig {
     generated_text: Option<String>,
     active_include_dir: Option<PathBuf>,
     active_overrides: Overrides,
+    include_composer: bool,
     reload_file_active: bool,
     initialized: bool,
 }
 
 impl GeneratedConfig {
-    pub fn open(source_path: &Path) -> Result<Self> {
-        let source_files =
-            render_project(source_path, &Overrides::new(), &next_include_dir_name())?.source_files;
+    pub fn open(source_path: &Path, include_composer: bool) -> Result<Self> {
+        let source_files = render_project_with_composer(
+            source_path,
+            &Overrides::new(),
+            &next_include_dir_name(),
+            include_composer,
+        )?
+        .source_files;
         let generated_path = generated_path(source_path);
         let generated_text = match std::fs::read_to_string(&generated_path) {
             Ok(text) => Some(text),
@@ -650,6 +673,7 @@ impl GeneratedConfig {
             generated_text,
             active_include_dir,
             active_overrides: Overrides::new(),
+            include_composer,
             reload_file_active: false,
             initialized: false,
         })
@@ -659,16 +683,28 @@ impl GeneratedConfig {
         &mut self,
         source_path: &Path,
         overrides: &Overrides,
+        include_composer: bool,
         force: bool,
         reload: impl FnOnce(bool, &Path) -> Result<()>,
     ) -> Result<bool> {
         let include_dir_name = next_include_dir_name();
-        let rendered = render_project(source_path, overrides, &include_dir_name)?;
+        let rendered = render_project_with_composer(
+            source_path,
+            overrides,
+            &include_dir_name,
+            include_composer,
+        )?;
         let path_changed = source_path != self.source_path;
         let force = force || !self.initialized;
         let content_changed = rendered.source_files != self.source_files;
         let overrides_changed = overrides != &self.active_overrides;
-        if !force && !path_changed && !content_changed && !overrides_changed {
+        let composer_include_changed = include_composer != self.include_composer;
+        if !force
+            && !path_changed
+            && !content_changed
+            && !overrides_changed
+            && !composer_include_changed
+        {
             return Ok(false);
         }
         let next_generated_path = generated_path(source_path);
@@ -725,6 +761,7 @@ impl GeneratedConfig {
         self.generated_text = Some(candidate);
         self.active_include_dir = new_include_dir;
         self.active_overrides = overrides.clone();
+        self.include_composer = include_composer;
         self.reload_file_active = true;
         self.initialized = true;
         Ok(true)
@@ -868,6 +905,39 @@ mod tests {
     }
 
     #[test]
+    fn composer_output_is_included_only_when_requested() {
+        let dir = std::env::temp_dir().join(format!("kanman-composer-root-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("config.kbd");
+        std::fs::write(&source_path, "(deflayermap (base) a b)\n").unwrap();
+
+        let without =
+            render_project(&source_path, &Overrides::new(), ".kanman-validation").unwrap();
+        assert!(!without.root.contains("composer.gen.kbd"));
+
+        let with = render_project_with_composer(
+            &source_path,
+            &Overrides::new(),
+            ".kanman-validation",
+            true,
+        )
+        .unwrap();
+        assert!(with.root.contains("(include \"composer.gen.kbd\")\n"));
+
+        std::fs::write(&source_path, "(include composer/generated.kbd)\n").unwrap();
+        let legacy = render_project_with_composer(
+            &source_path,
+            &Overrides::new(),
+            ".kanman-validation",
+            true,
+        )
+        .unwrap();
+        assert_eq!(legacy.root.matches("composer.gen.kbd").count(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn redirects_legacy_composer_include_to_generated_directory() {
         let dir =
             std::env::temp_dir().join(format!("kanman-composer-include-{}", std::process::id()));
@@ -919,20 +989,20 @@ mod tests {
         let included_path = dir.join("layers.kbd");
         std::fs::write(&source_path, "(include layers.kbd)\n").unwrap();
         std::fs::write(&included_path, "(deflayermap (vim) h left)\n").unwrap();
-        let mut manager = GeneratedConfig::open(&source_path).unwrap();
+        let mut manager = GeneratedConfig::open(&source_path, false).unwrap();
         let changed = overrides("vim", &[("h", "right")]);
         manager
-            .apply(&source_path, &changed, true, |_, _| Ok(()))
+            .apply(&source_path, &changed, false, true, |_, _| Ok(()))
             .unwrap();
         assert!(!manager
-            .apply(&source_path, &changed, false, |_, _| {
+            .apply(&source_path, &changed, false, false, |_, _| {
                 panic!("unchanged included config must not reload")
             })
             .unwrap());
         std::fs::write(&included_path, "(deflayermap (vim) h home)\n").unwrap();
         let mut reloaded = false;
         assert!(manager
-            .apply(&source_path, &changed, false, |file_reload, _| {
+            .apply(&source_path, &changed, false, false, |file_reload, _| {
                 reloaded = !file_reload;
                 Ok(())
             })
@@ -947,24 +1017,30 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let source_path = dir.join("config.kbd");
         std::fs::write(&source_path, "(deflayermap (base) a b)\n").unwrap();
-        let mut generated = GeneratedConfig::open(&source_path).unwrap();
+        let mut generated = GeneratedConfig::open(&source_path, false).unwrap();
         let mut startup_used_file_reload = false;
         assert!(generated
-            .apply(&source_path, &Overrides::new(), true, |file_reload, _| {
-                startup_used_file_reload = file_reload;
-                Ok(())
-            })
+            .apply(
+                &source_path,
+                &Overrides::new(),
+                false,
+                true,
+                |file_reload, _| {
+                    startup_used_file_reload = file_reload;
+                    Ok(())
+                }
+            )
             .unwrap());
         assert!(startup_used_file_reload);
         assert!(!generated
-            .apply(&source_path, &Overrides::new(), false, |_, _| {
+            .apply(&source_path, &Overrides::new(), false, false, |_, _| {
                 panic!("unchanged effective config must not reload")
             })
             .unwrap());
         let changed = overrides("base", &[("a", "c")]);
         let mut calls = Vec::new();
         assert!(generated
-            .apply(&source_path, &changed, false, |file_reload, path| {
+            .apply(&source_path, &changed, false, false, |file_reload, path| {
                 calls.push((file_reload, path.to_owned()));
                 Ok(())
             })
@@ -975,14 +1051,14 @@ mod tests {
             .unwrap()
             .contains("a c"));
         assert!(!generated
-            .apply(&source_path, &changed, false, |_, _| {
+            .apply(&source_path, &changed, false, false, |_, _| {
                 panic!("unchanged effective config must not reload")
             })
             .unwrap());
         std::fs::write(&source_path, "; source changed\n(deflayermap (base) a b)\n").unwrap();
         let mut source_reload = false;
         assert!(generated
-            .apply(&source_path, &changed, false, |file_reload, _| {
+            .apply(&source_path, &changed, false, false, |file_reload, _| {
                 source_reload = !file_reload;
                 Ok(())
             })
@@ -1000,13 +1076,19 @@ mod tests {
         std::fs::create_dir_all(generated.parent().unwrap()).unwrap();
         std::fs::write(&source_path, "(deflayermap (base) a b)\n").unwrap();
         std::fs::write(&generated, "stale override\\n").unwrap();
-        let mut manager = GeneratedConfig::open(&source_path).unwrap();
+        let mut manager = GeneratedConfig::open(&source_path, false).unwrap();
         let mut used_file_reload = false;
         assert!(manager
-            .apply(&source_path, &Overrides::new(), false, |file_reload, _| {
-                used_file_reload = file_reload;
-                Ok(())
-            })
+            .apply(
+                &source_path,
+                &Overrides::new(),
+                false,
+                false,
+                |file_reload, _| {
+                    used_file_reload = file_reload;
+                    Ok(())
+                }
+            )
             .unwrap());
         assert!(used_file_reload);
         assert_eq!(
@@ -1025,10 +1107,10 @@ mod tests {
         std::fs::create_dir_all(generated.parent().unwrap()).unwrap();
         std::fs::write(&source_path, "(deflayermap (base) a b)\n").unwrap();
         std::fs::write(&generated, "previous config\n").unwrap();
-        let mut manager = GeneratedConfig::open(&source_path).unwrap();
+        let mut manager = GeneratedConfig::open(&source_path, false).unwrap();
         let changed = overrides("base", &[("a", "c")]);
         assert!(manager
-            .apply(&source_path, &changed, true, |_, _| {
+            .apply(&source_path, &changed, false, true, |_, _| {
                 anyhow::bail!("reload rejected")
             })
             .is_err());
@@ -1038,7 +1120,7 @@ mod tests {
         );
         let mut used_file_reload = false;
         manager
-            .apply(&source_path, &changed, false, |file_reload, _| {
+            .apply(&source_path, &changed, false, false, |file_reload, _| {
                 used_file_reload = file_reload;
                 Ok(())
             })
