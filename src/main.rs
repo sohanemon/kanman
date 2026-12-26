@@ -1,5 +1,6 @@
 mod config;
 mod kanata;
+mod kbd;
 mod wm;
 
 use anyhow::{bail, Context, Result};
@@ -18,6 +19,8 @@ use std::time::Duration;
 enum AppCommand {
     /// Create a starter config file without overwriting an existing config.
     Init,
+    /// Generate the Kanata config copy required for key overrides.
+    Generate,
     /// List Kanata layers as JSON.
     Layers,
     /// Show the current layer, or switch to NAME.
@@ -87,12 +90,20 @@ fn init_config(path: &Path) -> Result<()> {
     const EXAMPLE: &str = r#"# NOTE: Set a fallback layer to avoid retaining an app-specific layer.
 # default_layer = "default"
 #
+# NOTE: Set this only when using per-app key overrides.
+# kanata_config = "~/.config/kanata/config.kbd"
+# NOTE: Run `kanman generate` and pass both source and generated --cfg paths to Kanata.
+#
 # NOTE: Uncomment and customize a rule to enable behavior.
 # [[rules]]
 # class = "^firefox$"
 # layer = "web"
 # on_enter = { cmd = "notify-send 'Entered Firefox'" }
 # on_leave = { cmd = "notify-send 'Left Firefox'" }
+#
+# NOTE: Key actions are copied into kanman.generated.kbd; the source is never edited.
+# [rules.keys.web]
+# h = "(unmod lsft left)"
 "#;
     if let Some(parent) = path
         .parent()
@@ -112,6 +123,64 @@ fn init_config(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn generate_config(path: &Path) -> Result<()> {
+    let config = config::ConfigFile::load(path, &[])?;
+    if !config
+        .config()
+        .rules
+        .iter()
+        .any(|rule| !rule.keys.is_empty())
+    {
+        bail!("no rule uses keys; add a [rules.keys.<layer>] table first");
+    }
+    let source_path = config
+        .config()
+        .kanata_config
+        .as_deref()
+        .context("kanata_config is required when a rule uses keys")?;
+    let source = std::fs::read_to_string(source_path)
+        .with_context(|| format!("cannot read Kanata config {}", source_path.display()))?;
+    validate_rule_overrides(&source, &config.config().rules)?;
+    let output = kbd::render(&source, &kbd::Overrides::new())?;
+    let generated_path = kbd::generated_path(source_path);
+    kbd::write_atomic(&generated_path, &output)?;
+    println!("generated {}", generated_path.display());
+    Ok(())
+}
+
+fn validate_rule_overrides(source: &str, rules: &[config::Rule]) -> Result<()> {
+    for (index, rule) in rules.iter().enumerate() {
+        kbd::render(source, &rule.keys)
+            .with_context(|| format!("invalid key overrides in rule #{}", index + 1))?;
+    }
+    Ok(())
+}
+
+fn ensure_generated(
+    config: &config::Config,
+    generated: &mut Option<kbd::GeneratedConfig>,
+) -> Result<()> {
+    if generated.is_some() || !config.rules.iter().any(|rule| !rule.keys.is_empty()) {
+        return Ok(());
+    }
+    let source_path = config
+        .kanata_config
+        .as_deref()
+        .context("kanata_config is required when a rule uses keys")?;
+    let manager = kbd::GeneratedConfig::open(source_path)?;
+    let source = std::fs::read_to_string(source_path)
+        .with_context(|| format!("cannot read Kanata config {}", source_path.display()))?;
+    validate_rule_overrides(&source, &config.rules)?;
+    *generated = Some(manager);
+    Ok(())
+}
+
+fn ensure_generated_or_log(config: &config::Config, generated: &mut Option<kbd::GeneratedConfig>) {
+    if let Err(error) = ensure_generated(config, generated) {
+        log::error!("cannot prepare key overrides: {error:#}");
+    }
+}
+
 fn run_cmd(cmd: String) {
     std::thread::spawn(
         move || match Command::new("sh").args(["-c", &cmd]).output() {
@@ -128,6 +197,8 @@ fn run_cmd(cmd: String) {
 fn focus_window(
     win: wm::Window,
     config: &config::Config,
+    config_path: &Path,
+    mut generated: Option<&mut kbd::GeneratedConfig>,
     kanata: &mut Kanata,
     last_window: &mut Option<wm::Window>,
     last_rule: &mut Option<usize>,
@@ -139,6 +210,58 @@ fn focus_window(
         if let Some(previous) = (*last_rule).filter(|previous| Some(*previous) != found) {
             if let Some(actions) = &config.rules[previous].on_leave {
                 run_actions(actions, kanata)?;
+            }
+        }
+        let mut did_reload = false;
+        let layer_before_reload = if generated.is_some() {
+            Some(kanata.current_layer_name()?)
+        } else {
+            None
+        };
+        let key_source_path = config
+            .kanata_config
+            .clone()
+            .or_else(|| {
+                generated
+                    .as_ref()
+                    .map(|generated| generated.source_path().to_owned())
+            })
+            .unwrap_or_else(|| config_path.to_owned());
+        if let Some(generated) = generated.as_mut() {
+            let overrides = found
+                .map(|index| config.rules[index].keys.clone())
+                .unwrap_or_default();
+            match generated.apply(&key_source_path, &overrides, false, |file_reload, path| {
+                if file_reload {
+                    kanata.reload_file(path)
+                } else {
+                    kanata.reload_current()
+                }
+            }) {
+                Ok(reloaded) => did_reload = reloaded,
+                Err(error) => {
+                    log::error!("key override update failed; keeping last good config: {error:#}")
+                }
+            }
+        }
+        if did_reload {
+            let restore_layer = found
+                .and_then(|index| config.rules[index].layer.as_deref())
+                .or_else(|| {
+                    found
+                        .is_none()
+                        .then_some(config.default_layer.as_deref())
+                        .flatten()
+                })
+                .or(layer_before_reload.as_deref());
+            if let Some(layer) = restore_layer {
+                kanata.change_layer(layer)?;
+            }
+            if !entered {
+                if let Some(actions) = found.and_then(|index| config.rules[index].on_enter.as_ref())
+                {
+                    reapply_held_fake_key(actions, kanata)?;
+                }
             }
         }
         if let Some(i) = found {
@@ -166,6 +289,32 @@ fn focus_window(
     }
 }
 
+fn key_config_path<'a>(
+    config: &'a config::Config,
+    generated: Option<&'a kbd::GeneratedConfig>,
+) -> Option<&'a Path> {
+    if config.rules.iter().any(|rule| !rule.keys.is_empty()) {
+        config.kanata_config.as_deref()
+    } else {
+        generated.map(kbd::GeneratedConfig::source_path)
+    }
+}
+
+fn reapply_held_fake_key(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
+    let Some((name, action)) = &actions.fake_key else {
+        return Ok(());
+    };
+    let parsed = config::action(action)?;
+    if matches!(
+        parsed,
+        kanata_tcp_protocol::FakeKeyActionMessage::Press
+            | kanata_tcp_protocol::FakeKeyActionMessage::Toggle
+    ) {
+        kanata.fake_key(name, parsed)?;
+    }
+    Ok(())
+}
+
 fn run_actions(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
     if let Some(cmd) = &actions.cmd {
         run_cmd(cmd.clone());
@@ -179,6 +328,7 @@ fn run_actions(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
 enum AppEvent {
     Window(wm::Window),
     ConfigChanged,
+    KanataConfigChanged,
     ConfigWatchError(String),
     ListenerStopped,
 }
@@ -186,7 +336,7 @@ enum AppEvent {
 fn config_event_matches(event: &notify::Event, target: Option<&OsStr>) -> bool {
     event.need_rescan()
         || event.paths.is_empty()
-        || target.is_none_or(|name| {
+        || target.is_some_and(|name| {
             event
                 .paths
                 .iter()
@@ -194,8 +344,28 @@ fn config_event_matches(event: &notify::Event, target: Option<&OsStr>) -> bool {
         })
 }
 
-fn watch_config(path: &Path, tx: mpsc::Sender<AppEvent>) -> Result<RecommendedWatcher> {
+fn watch_config(
+    path: &Path,
+    kanata_path: Option<&Path>,
+    tx: mpsc::Sender<AppEvent>,
+) -> Result<RecommendedWatcher> {
     let target = path.file_name().map(ToOwned::to_owned);
+    let kanata_target = kanata_path.and_then(Path::file_name).map(ToOwned::to_owned);
+    let mut parents = vec![path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_owned()];
+    if let Some(kanata_path) = kanata_path {
+        let parent = kanata_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_owned();
+        if !parents.contains(&parent) {
+            parents.push(parent);
+        }
+    }
     // NOTE: Exclude access events so reading the config cannot retrigger a reload.
     let notify_config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
     let mut watcher = RecommendedWatcher::new(
@@ -203,6 +373,9 @@ fn watch_config(path: &Path, tx: mpsc::Sender<AppEvent>) -> Result<RecommendedWa
             Ok(event) => {
                 if config_event_matches(&event, target.as_deref()) {
                     let _ = tx.send(AppEvent::ConfigChanged);
+                }
+                if config_event_matches(&event, kanata_target.as_deref()) {
+                    let _ = tx.send(AppEvent::KanataConfigChanged);
                 }
             }
             Err(error) => {
@@ -212,14 +385,12 @@ fn watch_config(path: &Path, tx: mpsc::Sender<AppEvent>) -> Result<RecommendedWa
         notify_config,
     )
     .context("cannot create config watcher")?;
-    // NOTE: Watch the parent directory so atomic replace saves are observed too.
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    watcher
-        .watch(parent, RecursiveMode::NonRecursive)
-        .with_context(|| format!("cannot watch config directory {}", parent.display()))?;
+    // NOTE: Watch parent directories so atomic replace saves are observed too.
+    for parent in parents {
+        watcher
+            .watch(&parent, RecursiveMode::NonRecursive)
+            .with_context(|| format!("cannot watch config directory {}", parent.display()))?;
+    }
     Ok(watcher)
 }
 
@@ -239,6 +410,7 @@ fn run() -> Result<()> {
     let mut kanata = Kanata::new(args.port);
     match args.command {
         Some(AppCommand::Init) => init_config(&args.config.unwrap_or_else(default_config))?,
+        Some(AppCommand::Generate) => generate_config(&args.config.unwrap_or_else(default_config))?,
         Some(AppCommand::Layers) => {
             println!("{}", serde_json::to_string(&kanata.layer_names()?)?);
         }
@@ -257,6 +429,43 @@ fn run() -> Result<()> {
             let path = args.config.unwrap_or_else(default_config);
             let layers = kanata.layer_names()?;
             let mut loaded = config::ConfigFile::load(&path, &layers)?;
+            let mut generated = None;
+            ensure_generated(loaded.config(), &mut generated)?;
+            let initial_window = wm.active_window()?;
+            if let Some(generated) = &mut generated {
+                let previous_layer = kanata.current_layer_name()?;
+                let initial_rule = config::find(&loaded.config().rules, &initial_window);
+                let overrides = initial_rule
+                    .map(|index| loaded.config().rules[index].keys.clone())
+                    .unwrap_or_default();
+                if let Err(error) = generated.apply(
+                    loaded
+                        .config()
+                        .kanata_config
+                        .as_deref()
+                        .context("kanata_config is required when a rule uses keys")?,
+                    &overrides,
+                    true,
+                    |_, path| kanata.reload_file(path),
+                ) {
+                    log::error!("initial generated config reload failed; keeping last good config: {error:#}");
+                } else {
+                    let restore_layer = initial_rule
+                        .and_then(|index| loaded.config().rules[index].layer.as_deref())
+                        .or_else(|| {
+                            initial_rule
+                                .is_none()
+                                .then_some(loaded.config().default_layer.as_deref())
+                                .flatten()
+                        })
+                        .unwrap_or(&previous_layer);
+                    if let Err(error) = kanata.change_layer(restore_layer) {
+                        log::error!(
+                            "cannot restore layer after generated config reload: {error:#}"
+                        );
+                    }
+                }
+            }
             println!("kanman: watching window focus (press Ctrl+C to stop)");
             let (tx, rx) = mpsc::channel::<AppEvent>();
             let listener_tx = tx.clone();
@@ -271,11 +480,24 @@ fn run() -> Result<()> {
                 let _ = listener_tx.send(AppEvent::ListenerStopped);
                 result
             });
-            let _watcher = watch_config(&path, tx)?;
+            let mut watcher = watch_config(
+                &path,
+                key_config_path(loaded.config(), generated.as_ref()),
+                tx.clone(),
+            )?;
             let mut last_window: Option<wm::Window> = None;
             let mut last_rule = None;
             let mut last_reload_error: Option<String> = None;
             let mut pending = None;
+            focus_window(
+                initial_window,
+                loaded.config(),
+                &path,
+                generated.as_mut(),
+                &mut kanata,
+                &mut last_window,
+                &mut last_rule,
+            );
             loop {
                 let event = match pending.take() {
                     Some(event) => event,
@@ -304,11 +526,22 @@ fn run() -> Result<()> {
                             Ok(true) => {
                                 last_reload_error = None;
                                 log::info!("config reloaded: {}", path.display());
+                                ensure_generated_or_log(loaded.config(), &mut generated);
+                                let _previous_watcher = std::mem::replace(
+                                    &mut watcher,
+                                    watch_config(
+                                        &path,
+                                        key_config_path(loaded.config(), generated.as_ref()),
+                                        tx.clone(),
+                                    )?,
+                                );
                                 if let Some(win) = last_window.take() {
                                     last_rule = None;
                                     focus_window(
                                         win,
                                         loaded.config(),
+                                        &path,
+                                        generated.as_mut(),
                                         &mut kanata,
                                         &mut last_window,
                                         &mut last_rule,
@@ -326,13 +559,30 @@ fn run() -> Result<()> {
                             }
                         }
                     }
+                    AppEvent::KanataConfigChanged => {
+                        ensure_generated_or_log(loaded.config(), &mut generated);
+                        if let Some(win) = last_window.clone() {
+                            focus_window(
+                                win,
+                                loaded.config(),
+                                &path,
+                                generated.as_mut(),
+                                &mut kanata,
+                                &mut last_window,
+                                &mut last_rule,
+                            );
+                        }
+                    }
                     AppEvent::Window(win) => {
                         if last_window.as_ref() == Some(&win) {
                             continue;
                         }
+                        ensure_generated_or_log(loaded.config(), &mut generated);
                         focus_window(
                             win,
                             loaded.config(),
+                            &path,
+                            generated.as_mut(),
                             &mut kanata,
                             &mut last_window,
                             &mut last_rule,
@@ -399,7 +649,7 @@ mod tests {
         let path = dir.join("kanman.toml");
         std::fs::write(&path, "default_layer = \"base\"\n").unwrap();
         let (tx, rx) = mpsc::channel();
-        let _watcher = watch_config(&path, tx).unwrap();
+        let _watcher = watch_config(&path, None, tx).unwrap();
 
         std::fs::write(&path, "default_layer = \"web\"\n").unwrap();
         assert!(matches!(

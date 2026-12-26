@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use kanata_tcp_protocol::FakeKeyActionMessage;
 use regex::Regex;
 use serde::Deserialize;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::wm::Window;
 
@@ -10,6 +11,7 @@ use crate::wm::Window;
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     default_layer: Option<String>,
+    kanata_config: Option<PathBuf>,
     #[serde(default)]
     rules: Vec<RawRule>,
 }
@@ -22,6 +24,8 @@ struct RawRule {
     layer: Option<String>,
     on_enter: Option<Actions>,
     on_leave: Option<Actions>,
+    #[serde(default)]
+    keys: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +37,7 @@ pub struct Actions {
 
 pub struct Config {
     pub default_layer: Option<String>,
+    pub kanata_config: Option<PathBuf>,
     pub rules: Vec<Rule>,
 }
 
@@ -42,6 +47,7 @@ pub struct Rule {
     pub layer: Option<String>,
     pub on_enter: Option<Actions>,
     pub on_leave: Option<Actions>,
+    pub keys: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 pub fn action(input: &str) -> Result<FakeKeyActionMessage> {
@@ -64,10 +70,17 @@ fn pattern(p: Option<String>) -> Result<Option<Regex>> {
 
 pub fn parse(text: &str, layers: &[String]) -> Result<Config> {
     let raw: RawConfig = toml::from_str(text).context("expected TOML with [[rules]] entries")?;
-    if let Some(layer) = &raw.default_layer {
-        if !layers.contains(layer) {
-            bail!("default_layer '{layer}' is not defined in kanata (see --layers)");
+    if !layers.is_empty() {
+        if let Some(layer) = &raw.default_layer {
+            if !layers.contains(layer) {
+                bail!("default_layer '{layer}' is not defined in kanata (see --layers)");
+            }
         }
+    }
+    let has_key_overrides = raw.rules.iter().any(|rule| !rule.keys.is_empty());
+    let kanata_config = raw.kanata_config.map(expand_home).transpose()?;
+    if has_key_overrides && kanata_config.is_none() {
+        bail!("kanata_config is required when a rule uses keys");
     }
     let rules = raw
         .rules
@@ -77,6 +90,7 @@ pub fn parse(text: &str, layers: &[String]) -> Result<Config> {
         .collect::<Result<Vec<_>>>()?;
     Ok(Config {
         default_layer: raw.default_layer,
+        kanata_config,
         rules,
     })
 }
@@ -87,6 +101,7 @@ fn rule(r: RawRule, layers: &[String]) -> Result<Rule> {
         && r.layer.is_none()
         && r.on_enter.is_none()
         && r.on_leave.is_none()
+        && r.keys.is_empty()
     {
         bail!("must define at least one rule field");
     }
@@ -99,8 +114,24 @@ fn rule(r: RawRule, layers: &[String]) -> Result<Rule> {
         validate_actions(actions)?;
     }
     if let Some(l) = &r.layer {
-        if !layers.contains(l) {
+        if !layers.is_empty() && !layers.contains(l) {
             bail!("layer '{l}' is not defined in kanata (see --layers)");
+        }
+    }
+    for (layer, keys) in &r.keys {
+        if !layers.is_empty() && !layers.contains(layer) {
+            bail!("key override layer '{layer}' is not defined in kanata (see --layers)");
+        }
+        if layer.trim().is_empty() {
+            bail!("key override layer must not be blank");
+        }
+        if keys.is_empty() {
+            bail!("key override table for layer '{layer}' must not be empty");
+        }
+        for (key, action) in keys {
+            if key.trim().is_empty() || action.trim().is_empty() {
+                bail!("key names and Kanata actions must not be blank");
+            }
         }
     }
     Ok(Rule {
@@ -109,6 +140,7 @@ fn rule(r: RawRule, layers: &[String]) -> Result<Rule> {
         layer: r.layer,
         on_enter: r.on_enter,
         on_leave: r.on_leave,
+        keys: r.keys,
     })
 }
 
@@ -130,6 +162,19 @@ fn validate_actions(actions: &Actions) -> Result<()> {
         action(action_name)?;
     }
     Ok(())
+}
+
+fn expand_home(path: PathBuf) -> Result<PathBuf> {
+    if path == Path::new("~") {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("cannot expand '~' because HOME is not set");
+    }
+    if let Some(rest) = path.to_str().and_then(|value| value.strip_prefix("~/")) {
+        let home = std::env::var_os("HOME").context("cannot expand '~' because HOME is not set")?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    Ok(path)
 }
 
 fn read(path: &Path) -> Result<String> {
@@ -228,6 +273,60 @@ mod tests {
         assert!(file.refresh(&path).unwrap());
         assert_eq!(file.config().default_layer.as_deref(), Some("web"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_key_overrides_in_dotted_and_table_forms() {
+        let config = parse(
+            r#"
+                kanata_config = "~/.config/kanata/config.kbd"
+                [[rules]]
+                class = "firefox"
+                keys.vim_layer = { d = "pgdn", h = "(unmod lsft left)" }
+                [rules.keys.command_layer]
+                w = "(unmod lctl bspc)"
+            "#,
+            &["vim_layer".to_owned(), "command_layer".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(config.rules[0].keys["vim_layer"]["d"], "pgdn");
+        assert_eq!(
+            config.rules[0].keys["command_layer"]["w"],
+            "(unmod lctl bspc)"
+        );
+        assert!(config
+            .kanata_config
+            .as_ref()
+            .unwrap()
+            .ends_with(".config/kanata/config.kbd"));
+        assert!(parse(
+            r#"[[rules]]
+class = "firefox"
+keys.missing = { h = "left" }
+"#,
+            &["vim_layer".to_owned()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn kanata_config_is_required_only_for_key_overrides() {
+        let without_keys = parse(
+            r#"[[rules]]
+class = "firefox"
+"#,
+            &[],
+        )
+        .unwrap();
+        assert!(without_keys.kanata_config.is_none());
+        assert!(parse(
+            r#"[[rules]]
+class = "firefox"
+keys.vim = { h = "left" }
+"#,
+            &[],
+        )
+        .is_err());
     }
 
     #[test]

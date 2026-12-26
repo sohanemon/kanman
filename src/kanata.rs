@@ -115,6 +115,66 @@ impl Kanata {
         }
     }
 
+    fn reload(&mut self, command: ClientMessage) -> Result<()> {
+        self.send(command)?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            while let Some(i) = self.buf.iter().position(|&byte| byte == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=i).collect();
+                if let Ok(response) = serde_json::from_slice::<ServerResponse>(&line) {
+                    if let ServerResponse::Error { msg } = response {
+                        bail!("kanata reload error: {msg}");
+                    }
+                    continue;
+                }
+                let Ok(parsed) = serde_json::from_slice::<ServerMessage>(&line) else {
+                    continue;
+                };
+                match parsed {
+                    ServerMessage::Error { msg } => bail!("kanata reload error: {msg}"),
+                    ServerMessage::ReloadResult { ok: true, .. } => return Ok(()),
+                    ServerMessage::ReloadResult {
+                        ok: false,
+                        timeout_ms,
+                    } => bail!("kanata reload failed (timeout_ms={timeout_ms:?})"),
+                    _ => {}
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("timed out waiting for kanata ReloadResult");
+            }
+            let stream = self.stream()?;
+            stream.set_read_timeout(Some(left))?;
+            let mut chunk = [0u8; 1024];
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    self.stream = None;
+                    bail!("kanata closed the connection during reload");
+                }
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub fn reload_file(&mut self, path: &std::path::Path) -> Result<()> {
+        self.reload(ClientMessage::ReloadFile {
+            path: path.to_string_lossy().into_owned(),
+            wait: Some(true),
+            timeout_ms: Some(10_000),
+        })
+    }
+
+    pub fn reload_current(&mut self) -> Result<()> {
+        self.reload(ClientMessage::Reload {
+            wait: Some(true),
+            timeout_ms: Some(10_000),
+        })
+    }
+
     pub fn layer_names(&mut self) -> Result<Vec<String>> {
         match self.request(ClientMessage::RequestLayerNames {})? {
             ServerMessage::LayerNames { names } => Ok(names),
@@ -181,6 +241,64 @@ mod tests {
         let reply: ServerMessage =
             serde_json::from_str(r#"{"LayerNames":{"names":["base","web"]}}"#).unwrap();
         assert!(matches!(reply, ServerMessage::LayerNames { names } if names == ["base", "web"]));
+    }
+
+    #[test]
+    fn reload_waits_for_reload_result_after_async_pushes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let command: ClientMessage = serde_json::from_str(&line).unwrap();
+            assert!(matches!(
+                command,
+                ClientMessage::Reload {
+                    wait: Some(true),
+                    ..
+                }
+            ));
+            let mut stream = stream;
+            stream.write_all(
+                b"{\"status\":\"Ok\"}\n{\"LayerChange\":{\"new\":\"base\"}}\n{\"ReloadResult\":{\"ok\":true}}\n",
+            )
+            .unwrap();
+        });
+        let mut kanata = Kanata::new(addr);
+        kanata.reload_current().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reload_file_sends_path_and_waits_for_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let command: ClientMessage = serde_json::from_str(&line).unwrap();
+            assert!(matches!(
+                command,
+                ClientMessage::ReloadFile {
+                    path,
+                    wait: Some(true),
+                    ..
+                } if path == "/tmp/kanman.generated.kbd"
+            ));
+            let mut stream = stream;
+            stream
+                .write_all(b"{\"ReloadResult\":{\"ok\":true}}\n")
+                .unwrap();
+        });
+        let mut kanata = Kanata::new(addr);
+        kanata
+            .reload_file(std::path::Path::new("/tmp/kanman.generated.kbd"))
+            .unwrap();
+        server.join().unwrap();
     }
 
     #[test]

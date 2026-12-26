@@ -2,7 +2,7 @@
 
 An app-aware Kanata layer switcher for Linux. `kanman` watches the focused window and applies the first matching rule from a single TOML config file. Rules can switch layers and run commands or trigger Kanata fake keys when entered or left. Config changes are hot-reloaded while watching.
 
-Supports Hyprland, Sway, Niri, and X11. Kanata must be running with its TCP server enabled.
+Supports Hyprland, Sway, Niri, and X11. Kanata must be running with its TCP server enabled. Per-app key overrides also require Kanata's live-reload protocol.
 
 ## Requirements
 
@@ -34,7 +34,7 @@ Kanman reads one configuration file. Without `--config`, it uses the first exist
 2. `$XDG_CONFIG_HOME/kanman/kanman.toml`
 3. `$XDG_CONFIG_HOME/kanman/config.toml`
 
-If `XDG_CONFIG_HOME` is unset or empty, `~/.config` is used instead. If no config exists, normal startup exits with an error that suggests running `kanman init`. Run `kanman init` to create a starter file at the first path in the list; it will not overwrite an existing config. Use `kanman --config PATH init` to choose another path. The generated example rule is commented out, so it has no effect until enabled.
+If `XDG_CONFIG_HOME` is unset or empty, `~/.config` is used instead. If no config exists, normal startup exits with an error that suggests running `kanman init`. Run `kanman init` to create a starter file at the first path in the list; it will not overwrite an existing config. Use `kanman --config PATH init` to choose another path. The generated example rule is commented out, so it has no effect until enabled. Run `kanman generate` after enabling key overrides to create the required generated Kanata file.
 
 While watching, kanman uses filesystem notifications to detect config changes without polling. Saving a valid config reloads it after a short debounce and immediately reapplies it to the currently focused window. If the saved config is invalid or unreadable, kanman logs the error and keeps the previous valid config.
 
@@ -64,8 +64,41 @@ Available fields:
 | `layer` | string | Kanata layer to activate. Must be a layer known to Kanata. |
 | `on_enter` | table | Actions to run when this rule becomes active. Supports `cmd` and `fake_key`. |
 | `on_leave` | table | Actions to run when this rule stops matching. Supports `cmd` and `fake_key`. |
+| `keys.<layer>` | table | Kanata key-to-action overrides for this rule and layer. Values are raw Kanata actions. |
 
 Each rule must set at least one field. Unknown fields and blank strings are rejected. Action tables must contain `cmd` or `fake_key`; fake-key actions are `Press`, `Release`, `Tap`, or `Toggle` (case-insensitive). Commands run through `sh -c`; only use config files you trust. `on_leave` runs when focus moves to a different rule or to no matching rule; it does not run for title changes that keep the same rule active.
+
+## Per-app key overrides
+
+A rule can override selected keys while it matches. Other mappings in each targeted `deflayermap` stay unchanged. Kanman writes a separate `kanman.generated.kbd`; it never edits the source `.kbd` file. `kanata_config` is required only when a rule uses `keys`; `~` expands to `$HOME`. Both inline dotted keys and nested tables work:
+
+```toml
+kanata_config = "~/.config/kanata/config.kbd"
+
+[[rules]]
+class = "firefox"
+keys.vim_layer = { d = "pgdn", h = "(unmod lsft left)" }
+keys.command_layer = { w = "(unmod lctl bspc)" }
+
+[[rules]]
+class = "terminal"
+[rules.keys.alt_layer]
+"[" = "home"
+```
+
+Only `deflayermap` blocks in the main `.kbd` file are supported; the targeted layers must be defined there, not only in included files. Missing keys are added. Kanata aliases and other raw actions can be used as values.
+
+The generated file is a complete patched copy, not an overlay snippet. Adding an `include` line and putting only changed keys in that file would define the same `deflayermap` twice; Kanata rejects that with a duplicate-layer error. Including the full generated copy would also copy the `include` line into that file, making it include itself.
+
+Generate the file before starting Kanata. Kanata loads only the first `--cfg` path at startup; later paths are not merged. Put the generated copy first so it is active immediately:
+
+```sh
+kanman generate
+kanata --cfg ~/.config/kanata/kanman.generated.kbd --cfg ~/.config/kanata/config.kbd
+kanman
+```
+
+On startup kanman uses `ReloadFile` to activate the generated file. Later override or source `.kbd` changes are applied with a waited reload, and kanman restores the active rule's layer and held `on_enter` fake key. Reloads occur only when the effective key overrides or source `.kbd` contents change. Invalid patches or failed reloads are logged; the previous generated file is restored. Included-file layer maps and non-`deflayermap` formats are not supported.
 
 ## Kanata setup
 
@@ -78,6 +111,7 @@ Usage: kanman [OPTIONS] [COMMAND]
 
 Commands:
   init                      Create a starter config without overwriting an existing config
+  generate                  Generate the Kanata config copy required for key overrides
   layers                    List Kanata layers as JSON
   layer [NAME]              Show the current layer, or switch to NAME
   info                      Show details for the current layer
@@ -105,6 +139,7 @@ kanman window --delay 3 # show the focused window after three seconds
 kanman info             # show current layer details
 kanman layers           # list layers as JSON
 kanman init             # create the starter config
+kanman generate         # create kanman.generated.kbd for key overrides
 ```
 
 ## Behavior notes
