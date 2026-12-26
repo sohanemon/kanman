@@ -16,7 +16,10 @@ pub struct Window {
 
 impl Window {
     fn new(class: Option<&str>, title: Option<&str>) -> Self {
-        Self { class: class.unwrap_or("*").into(), title: title.unwrap_or("*").into() }
+        Self {
+            class: class.unwrap_or("*").into(),
+            title: title.unwrap_or("*").into(),
+        }
     }
 }
 
@@ -171,7 +174,9 @@ fn i3_read(s: &mut UnixStream) -> Result<(u32, Value)> {
 
 fn sway_focused(node: &Value) -> Option<Window> {
     if node["focused"].as_bool() == Some(true) {
-        let class = node["app_id"].as_str().or(node["window_properties"]["class"].as_str());
+        let class = node["app_id"]
+            .as_str()
+            .or(node["window_properties"]["class"].as_str());
         return Some(Window::new(class, node["name"].as_str()));
     }
     ["nodes", "floating_nodes"]
@@ -188,22 +193,33 @@ struct X11Atoms {
 
 impl X11Atoms {
     fn new(conn: &RustConnection) -> Result<Self> {
-        let atom = |n: &str| -> Result<u32> {
-            Ok(conn.intern_atom(false, n.as_bytes())?.reply()?.atom)
-        };
-        Ok(Self { active: atom("_NET_ACTIVE_WINDOW")?, name: atom("_NET_WM_NAME")? })
+        let atom =
+            |n: &str| -> Result<u32> { Ok(conn.intern_atom(false, n.as_bytes())?.reply()?.atom) };
+        Ok(Self {
+            active: atom("_NET_ACTIVE_WINDOW")?,
+            name: atom("_NET_WM_NAME")?,
+        })
     }
 }
 
 fn x11_window(conn: &RustConnection, root: u32, atoms: &X11Atoms) -> Result<Window> {
     let prop = |win: u32, atom: u32| -> Result<_> {
-        Ok(conn.get_property(false, win, atom, AtomEnum::ANY, 0, 4096)?.reply()?)
+        Ok(conn
+            .get_property(false, win, atom, AtomEnum::ANY, 0, 4096)?
+            .reply()?)
     };
-    let id = prop(root, atoms.active)?.value32().and_then(|mut v| v.next());
-    let Some(id) = id.filter(|&id| id != 0) else { return Ok(Window::new(None, None)) };
+    let id = prop(root, atoms.active)?
+        .value32()
+        .and_then(|mut v| v.next());
+    let Some(id) = id.filter(|&id| id != 0) else {
+        return Ok(Window::new(None, None));
+    };
     let title = prop(id, atoms.name)?.value;
     let class = prop(id, AtomEnum::WM_CLASS.into())?.value;
     let title = (!title.is_empty()).then(|| String::from_utf8_lossy(&title).into_owned());
-    let class = class.split(|&b| b == 0).nth(1).map(|c| String::from_utf8_lossy(c).into_owned());
+    let class = class
+        .split(|&b| b == 0)
+        .nth(1)
+        .map(|c| String::from_utf8_lossy(c).into_owned());
     Ok(Window::new(class.as_deref(), title.as_deref()))
 }

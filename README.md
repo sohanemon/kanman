@@ -1,6 +1,6 @@
 # kanman
 
-An app-aware Kanata layer switcher for Linux. `kanman` watches the focused window and applies the first matching rule from a JSON config. Rules can switch layers, run a command, trigger a Kanata fake key, or send a mouse-position request.
+An app-aware Kanata layer switcher for Linux. `kanman` watches the focused window and applies the first matching rule from a single TOML config file. Rules can switch layers, run a command, trigger a Kanata fake key, or send a mouse-position request.
 
 Supports Hyprland, Sway, Niri, and X11. Kanata must be running with its TCP server enabled.
 
@@ -18,50 +18,47 @@ cargo build --release
 
 The binary is at `target/release/kanman`. Install or symlink it somewhere on your `PATH` if desired.
 
-## Kanata setup
-
-Start Kanata with its TCP server enabled on the port kanman will use. The default is `10000`; configure Kanata to listen on that port before starting kanman. Use `--port` to select a different port or address.
-
 ## Configuration
 
-By default, kanman reads:
+Kanman reads one configuration file. Without `--config`, it uses the first existing path in this order:
 
-```text
-$XDG_CONFIG_HOME/kanata/apps.json
-```
+1. `$XDG_CONFIG_HOME/kanata/kanman.toml`
+2. `$XDG_CONFIG_HOME/kanman/kanman.toml`
+3. `$XDG_CONFIG_HOME/kanman/config.toml`
 
-If `XDG_CONFIG_HOME` is unset or empty, it uses `~/.config/kanata/apps.json`. Override this with `--config PATH`.
+If `XDG_CONFIG_HOME` is unset or empty, `~/.config` is used instead. If none of the files exists, kanman reports the first path as the missing config. `--config PATH` overrides discovery. All app rules belong in the selected file.
 
-The file is a JSON array. Rules are evaluated in order; the **first matching rule wins**. `class` and `title` are regular expressions matched against the focused window's class/app ID and title. Omit either key, set it to `"*"`, `false`, or `null` to match any value.
+Rules are declared as `[[rules]]` tables and evaluated in order; the **first matching rule wins**. `class` and `title` are regular expressions matched against the focused window's class/app ID and title. Omit either field or set it to `"*"` to match any value.
 
-```json
-[
-  {
-    "class": "firefox",
-    "layer": "web",
-    "cmd": "notify-send 'Browser focused'",
-    "fake_key": ["browser-key", "Tap"],
-    "set_mouse": [800, 450]
-  },
-  {
-    "title": "^Terminal.*",
-    "layer": "terminal"
-  }
-]
+```toml
+[[rules]]
+class = "firefox"
+layer = "web"
+cmd = "notify-send 'Browser focused'"
+fake_key = ["browser-key", "Tap"]
+set_mouse = [800, 450]
+
+[[rules]]
+title = "^Terminal.*"
+layer = "terminal"
 ```
 
 Available fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `class` | string, `false`, or `null` | Regex for the application class/app ID; omitted or `"*"` matches any. |
-| `title` | string, `false`, or `null` | Regex for the window title; omitted or `"*"` matches any. |
-| `layer` | string, `false`, or `null` | Kanata layer to activate. Must be a layer known to Kanata. |
-| `cmd` | string, `false`, or `null` | Shell command to run in the background when entering this rule. |
+| `class` | string | Regex for the application class/app ID; omitted or `"*"` matches any. |
+| `title` | string | Regex for the window title; omitted or `"*"` matches any. |
+| `layer` | string | Kanata layer to activate. Must be a layer known to Kanata. |
+| `cmd` | string | Shell command to run in the background when entering this rule. |
 | `fake_key` | `["KEY_NAME", "ACTION"]` | Kanata fake key action: `Press`, `Release`, `Tap`, or `Toggle` (case-insensitive). |
 | `set_mouse` | `[x, y]` | Request a mouse move through Kanata. Kanata does not currently support this on Linux. |
 
-A rule must be a non-empty object and unknown fields are rejected. Commands run through `sh -c`; only use config files you trust.
+Each rule must set at least one field. Unknown fields and blank strings are rejected. Commands run through `sh -c`; only use config files you trust.
+
+## Kanata setup
+
+Start Kanata with its TCP server enabled on the port kanman will use. The default is `10000`; use `--port` to select a different port or address.
 
 ## Usage
 
@@ -94,7 +91,7 @@ Examples:
 kanman --layers
 kanman --current-layer-name
 kanman --current-window-info
-kanman --port 10001 --config ~/.config/kanata/apps.json
+kanman --port 10001 --config ~/.config/kanata/kanman.toml
 ```
 
 ## Behavior notes

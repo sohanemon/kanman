@@ -1,35 +1,22 @@
 use anyhow::{bail, Context, Result};
 use regex::Regex;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use std::path::Path;
 
 use crate::wm::Window;
 
-/// Accept a string, or false/null to disable the key.
-fn optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum V {
-        Text(String),
-        Flag(bool),
-    }
-    match Option::<V>::deserialize(d)? {
-        None | Some(V::Flag(false)) => Ok(None),
-        Some(V::Text(s)) if !s.trim().is_empty() => Ok(Some(s)),
-        _ => Err(serde::de::Error::custom("expected a non-empty string, false or null")),
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    rules: Vec<RawRule>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRule {
-    #[serde(default, deserialize_with = "optional")]
     class: Option<String>,
-    #[serde(default, deserialize_with = "optional")]
     title: Option<String>,
-    #[serde(default, deserialize_with = "optional")]
     layer: Option<String>,
-    #[serde(default, deserialize_with = "optional")]
     cmd: Option<String>,
     fake_key: Option<(String, String)>,
     set_mouse: Option<(i32, i32)>,
@@ -59,20 +46,29 @@ fn pattern(p: Option<String>) -> Result<Option<Regex>> {
 }
 
 pub fn parse(text: &str, layers: &[String]) -> Result<Vec<Rule>> {
-    let raw: Vec<serde_json::Value> = serde_json::from_str(text).context("expected a JSON array")?;
-    raw.into_iter()
+    let raw: RawConfig = toml::from_str(text).context("expected TOML with [[rules]] entries")?;
+    raw.rules
+        .into_iter()
         .enumerate()
-        .map(|(i, v)| {
-            rule(v, layers).with_context(|| format!("invalid config: rule #{}", i + 1))
-        })
+        .map(|(i, r)| rule(r, layers).with_context(|| format!("invalid config: rule #{}", i + 1)))
         .collect()
 }
 
-fn rule(v: serde_json::Value, layers: &[String]) -> Result<Rule> {
-    if !v.as_object().is_some_and(|o| !o.is_empty()) {
-        bail!("must be a non-empty JSON object");
+fn rule(mut r: RawRule, layers: &[String]) -> Result<Rule> {
+    if r.class.is_none()
+        && r.title.is_none()
+        && r.layer.is_none()
+        && r.cmd.is_none()
+        && r.fake_key.is_none()
+        && r.set_mouse.is_none()
+    {
+        bail!("must define at least one rule field");
     }
-    let mut r: RawRule = serde_json::from_value(v)?;
+    for value in [&r.class, &r.title, &r.layer, &r.cmd].into_iter().flatten() {
+        if value.trim().is_empty() {
+            bail!("string fields must not be blank");
+        }
+    }
     if let Some(l) = &r.layer {
         if !layers.contains(l) {
             bail!("layer '{l}' is not defined in kanata (see --layers)");
@@ -102,8 +98,10 @@ pub fn load(path: &Path, layers: &[String]) -> Result<Vec<Rule>> {
 
 /// Index of the first matching rule.
 pub fn find(rules: &[Rule], win: &Window) -> Option<usize> {
-    let ok = |re: &Option<Regex>, s: &str| re.as_ref().map_or(true, |re| re.is_match(s));
-    rules.iter().position(|r| ok(&r.class, &win.class) && ok(&r.title, &win.title))
+    let ok = |re: &Option<Regex>, s: &str| re.as_ref().is_none_or(|re| re.is_match(s));
+    rules
+        .iter()
+        .position(|r| ok(&r.class, &win.class) && ok(&r.title, &win.title))
 }
 
 #[cfg(test)]
@@ -114,14 +112,31 @@ mod tests {
     fn matches_and_validates() {
         let layers = vec!["base".to_string(), "web".to_string()];
         let rules = parse(
-            r#"[{"class":"fire","layer":"web","cmd":false},{"class":"*","layer":"base"}]"#,
+            r#"
+                [[rules]]
+                class = "fire"
+                layer = "web"
+                cmd = "notify-send focused"
+
+                [[rules]]
+                class = "*"
+                layer = "base"
+            "#,
             &layers,
         )
         .unwrap();
-        let win = |c: &str| Window { class: c.into(), title: "x".into() };
+        let win = |c: &str| Window {
+            class: c.into(),
+            title: "x".into(),
+        };
         assert_eq!(find(&rules, &win("firefox")), Some(0));
         assert_eq!(find(&rules, &win("kitty")), Some(1));
-        for bad in [r#"[{}]"#, r#"[{"layer":"nope"}]"#, r#"[{"foo":1}]"#, r#"[{"cmd":""}]"#] {
+        for bad in [
+            "[[rules]]\n",
+            "[[rules]]\nlayer = \"missing\"\n",
+            "[[rules]]\nunknown = \"field\"\n",
+            "[[rules]]\ncmd = \"\"\n",
+        ] {
             assert!(parse(bad, &layers).is_err(), "{bad}");
         }
     }

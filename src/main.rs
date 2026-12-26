@@ -47,7 +47,7 @@ struct Args {
     /// Kanata port or IP:PORT
     #[arg(short, long, default_value = "10000", value_parser = address)]
     port: SocketAddr,
-    /// Config file [default: $XDG_CONFIG_HOME/kanata/apps.json]
+    /// Config file (default: first existing supported XDG path)
     #[arg(short, long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// Print the focused window, optionally after SECONDS
@@ -65,19 +65,35 @@ fn address(s: &str) -> Result<SocketAddr, String> {
 }
 
 fn default_config() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
-        .join("kanata/apps.json")
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
+    let candidates = [
+        config_dir.join("kanata/kanman.toml"),
+        config_dir.join("kanman/kanman.toml"),
+        config_dir.join("kanman/config.toml"),
+    ];
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone())
 }
 
 fn run_cmd(cmd: String) {
-    std::thread::spawn(move || match Command::new("sh").args(["-c", &cmd]).output() {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => log::error!("'{cmd}' failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
-        Err(e) => log::error!("'{cmd}' failed: {e}"),
-    });
+    std::thread::spawn(
+        move || match Command::new("sh").args(["-c", &cmd]).output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => log::error!(
+                "'{cmd}' failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => log::error!("'{cmd}' failed: {e}"),
+        },
+    );
 }
 
 fn run() -> Result<()> {

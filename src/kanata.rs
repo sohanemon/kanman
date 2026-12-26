@@ -12,13 +12,20 @@ pub struct Kanata {
 
 impl Kanata {
     pub fn new(addr: SocketAddr) -> Self {
-        Self { addr, stream: None, buf: Vec::new() }
+        Self {
+            addr,
+            stream: None,
+            buf: Vec::new(),
+        }
     }
 
     fn stream(&mut self) -> Result<&mut TcpStream> {
         if self.stream.is_none() {
             let s = TcpStream::connect(self.addr).with_context(|| {
-                format!("cannot connect to kanata, is it running with `-p {}`?", self.addr)
+                format!(
+                    "cannot connect to kanata, is it running with `-p {}`?",
+                    self.addr
+                )
             })?;
             s.set_nodelay(true)?;
             self.buf.clear();
@@ -29,7 +36,9 @@ impl Kanata {
 
     /// Drop pushed messages (e.g. LayerChange). Reconnect if kanata closed the socket.
     fn drain(&mut self) -> Result<()> {
-        let Some(s) = self.stream.as_mut() else { return Ok(()) };
+        let Some(s) = self.stream.as_mut() else {
+            return Ok(());
+        };
         s.set_nonblocking(true)?;
         let mut chunk = [0u8; 1024];
         let closed = loop {
