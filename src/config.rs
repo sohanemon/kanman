@@ -8,6 +8,8 @@ use crate::wm::Window;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    default_layer: Option<String>,
+    #[serde(default)]
     rules: Vec<RawRule>,
 }
 
@@ -20,6 +22,11 @@ struct RawRule {
     cmd: Option<String>,
     fake_key: Option<(String, String)>,
     set_mouse: Option<(i32, i32)>,
+}
+
+pub struct Config {
+    pub default_layer: Option<String>,
+    pub rules: Vec<Rule>,
 }
 
 pub struct Rule {
@@ -45,13 +52,23 @@ fn pattern(p: Option<String>) -> Result<Option<Regex>> {
     }
 }
 
-pub fn parse(text: &str, layers: &[String]) -> Result<Vec<Rule>> {
+pub fn parse(text: &str, layers: &[String]) -> Result<Config> {
     let raw: RawConfig = toml::from_str(text).context("expected TOML with [[rules]] entries")?;
-    raw.rules
+    if let Some(layer) = &raw.default_layer {
+        if !layers.contains(layer) {
+            bail!("default_layer '{layer}' is not defined in kanata (see --layers)");
+        }
+    }
+    let rules = raw
+        .rules
         .into_iter()
         .enumerate()
         .map(|(i, r)| rule(r, layers).with_context(|| format!("invalid config: rule #{}", i + 1)))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Config {
+        default_layer: raw.default_layer,
+        rules,
+    })
 }
 
 fn rule(mut r: RawRule, layers: &[String]) -> Result<Rule> {
@@ -90,9 +107,19 @@ fn rule(mut r: RawRule, layers: &[String]) -> Result<Rule> {
     })
 }
 
-pub fn load(path: &Path, layers: &[String]) -> Result<Vec<Rule>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read config {}", path.display()))?;
+pub fn load(path: &Path, layers: &[String]) -> Result<Config> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "config {} does not exist; run `kanman init` to create a starter config",
+                path.display()
+            );
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read config {}", path.display()));
+        }
+    };
     parse(&text, layers)
 }
 
@@ -109,18 +136,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_config_has_no_rules_or_default_layer() {
+        let config = parse("# empty config\\n", &[]).unwrap();
+        assert!(config.rules.is_empty());
+        assert!(config.default_layer.is_none());
+    }
+
+    #[test]
+    fn missing_config_is_an_error() {
+        let path =
+            std::env::temp_dir().join(format!("kanman-missing-config-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let Err(error) = load(&path, &[]) else {
+            panic!("missing config should return an error");
+        };
+        assert!(error.to_string().contains("kanman init"));
+    }
+
+    #[test]
     fn matches_and_validates() {
         let layers = vec!["base".to_string(), "web".to_string()];
-        let rules = parse(
+        let config = parse(
             r#"
+                default_layer = "base"
+
                 [[rules]]
                 class = "fire"
                 layer = "web"
                 cmd = "notify-send focused"
 
-                [[rules]]
-                class = "*"
-                layer = "base"
             "#,
             &layers,
         )
@@ -129,10 +173,12 @@ mod tests {
             class: c.into(),
             title: "x".into(),
         };
-        assert_eq!(find(&rules, &win("firefox")), Some(0));
-        assert_eq!(find(&rules, &win("kitty")), Some(1));
+        assert_eq!(config.default_layer.as_deref(), Some("base"));
+        assert_eq!(find(&config.rules, &win("firefox")), Some(0));
+        assert_eq!(find(&config.rules, &win("kitty")), None);
         for bad in [
             "[[rules]]\n",
+            "default_layer = \"missing\"\n",
             "[[rules]]\nlayer = \"missing\"\n",
             "[[rules]]\nunknown = \"field\"\n",
             "[[rules]]\ncmd = \"\"\n",

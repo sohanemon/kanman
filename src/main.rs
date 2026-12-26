@@ -2,13 +2,20 @@ mod config;
 mod kanata;
 mod wm;
 
-use anyhow::Result;
-use clap::{ArgAction, Parser, ValueEnum};
+use anyhow::{Context, Result};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use kanata::Kanata;
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+#[derive(Subcommand)]
+enum AppCommand {
+    /// Create a starter config file without overwriting an existing config.
+    Init,
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 #[value(rename_all = "UPPER")]
@@ -23,6 +30,8 @@ enum Level {
 #[derive(Parser)]
 #[command(version, disable_version_flag = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<AppCommand>,
     #[arg(long, value_enum, ignore_case = true, default_value = "WARNING")]
     log_level: Level,
     /// Log errors only
@@ -48,7 +57,7 @@ struct Args {
     #[arg(short, long, default_value = "10000", value_parser = address)]
     port: SocketAddr,
     /// Config file (default: first existing supported XDG path)
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
     /// Print the focused window, optionally after SECONDS
     #[arg(short = 'w', long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "0")]
@@ -83,6 +92,33 @@ fn default_config() -> PathBuf {
         .unwrap_or_else(|| candidates[0].clone())
 }
 
+fn init_config(path: &Path) -> Result<()> {
+    const EXAMPLE: &str = r#"# NOTE: Set a fallback layer to avoid retaining an app-specific layer.
+# default_layer = "default"
+#
+# NOTE: Uncomment and customize a rule to enable behavior.
+# [[rules]]
+# class = "^firefox$"
+# layer = "web"
+"#;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create config directory {}", parent.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("cannot create config {}", path.display()))?;
+    file.write_all(EXAMPLE.as_bytes())
+        .with_context(|| format!("cannot write config {}", path.display()))?;
+    println!("initialized config {}", path.display());
+    Ok(())
+}
+
 fn run_cmd(cmd: String) {
     std::thread::spawn(
         move || match Command::new("sh").args(["-c", &cmd]).output() {
@@ -106,6 +142,10 @@ fn run() -> Result<()> {
     };
     env_logger::Builder::new().filter_level(level).init();
 
+    if let Some(AppCommand::Init) = args.command {
+        return init_config(&args.config.unwrap_or_else(default_config));
+    }
+
     let mut kanata = Kanata::new(args.port);
 
     if args.layers {
@@ -126,7 +166,8 @@ fn run() -> Result<()> {
     } else {
         let wm = wm::Wm::detect()?;
         let path = args.config.unwrap_or_else(default_config);
-        let rules = config::load(&path, &kanata.layer_names()?)?;
+        let config = config::load(&path, &kanata.layer_names()?)?;
+        println!("kanman: watching window focus (press Ctrl+C to stop)");
         let mut last_window = None;
         let mut last_rule = None;
 
@@ -135,10 +176,10 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             log::info!("window: {win:?}");
-            let found = config::find(&rules, &win);
+            let found = config::find(&config.rules, &win);
             let entered = found != last_rule;
-            let result = found.map_or(Ok(()), |i| {
-                let rule = &rules[i];
+            let result = if let Some(i) = found {
+                let rule = &config.rules[i];
                 if let Some(layer) = &rule.layer {
                     kanata.change_layer(layer)?;
                 }
@@ -154,8 +195,12 @@ fn run() -> Result<()> {
                         kanata.set_mouse(x, y)?;
                     }
                 }
-                Ok::<_, anyhow::Error>(())
-            });
+                Ok(())
+            } else if let Some(layer) = &config.default_layer {
+                kanata.change_layer(layer)
+            } else {
+                Ok(())
+            };
             match result {
                 // Stay alive if kanata restarts; retry on the next focus change.
                 Err(e) => log::error!("{e:#}"),

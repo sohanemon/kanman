@@ -34,11 +34,13 @@ Kanman reads one configuration file. Without `--config`, it uses the first exist
 2. `$XDG_CONFIG_HOME/kanman/kanman.toml`
 3. `$XDG_CONFIG_HOME/kanman/config.toml`
 
-If `XDG_CONFIG_HOME` is unset or empty, `~/.config` is used instead. If none of the files exists, kanman reports the first path as the missing config. `--config PATH` overrides discovery. All app rules belong in the selected file.
+If `XDG_CONFIG_HOME` is unset or empty, `~/.config` is used instead. If no config exists, normal startup exits with an error that suggests running `kanman init`. Run `kanman init` to create a starter file at the first path in the list; it will not overwrite an existing config. Use `kanman --config PATH init` to choose another path. The generated example rule is commented out, so it has no effect until enabled.
 
-Rules are declared as `[[rules]]` tables and evaluated in order; the **first matching rule wins**. `class` and `title` are regular expressions matched against the focused window's class/app ID and title. Omit either field or set it to `"*"` to match any value.
+Rules are declared as `[[rules]]` tables and evaluated in order; the **first matching rule wins**. `class` and `title` are regular expressions matched against the focused window's class/app ID and title. Omit either field or set it to `"*"` to match any value. Set `default_layer` to the Kanata layer to activate whenever no rule matches; this avoids getting stuck in an app-specific layer after leaving that app. It must name a layer known to Kanata.
 
 ```toml
+default_layer = "default"
+
 [[rules]]
 class = "firefox"
 layer = "web"
@@ -55,6 +57,7 @@ Available fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
+| `default_layer` | string | Kanata layer to activate when no rule matches; omitted leaves the current layer unchanged. |
 | `class` | string | Regex for the application class/app ID; omitted or `"*"` matches any. |
 | `title` | string | Regex for the window title; omitted or `"*"` matches any. |
 | `layer` | string | Kanata layer to activate. Must be a layer known to Kanata. |
@@ -71,13 +74,14 @@ Start Kanata with its TCP server enabled on the port kanman will use. The defaul
 ## Usage
 
 ```text
-kanman [OPTIONS]
+kanman [OPTIONS] [COMMAND]
 ```
 
-With no one-shot command, kanman starts watching focus changes and applies matching rules.
+With no one-shot option or subcommand, kanman starts watching focus changes and applies matching rules. `kanman init` creates a starter config file.
 
 | Option | Description |
 | --- | --- |
+| `init` | Create a starter config without overwriting an existing file. |
 | `-p, --port <PORT>` | Kanata port, or `IP:PORT` (default: `10000`, on localhost). |
 | `-c, --config <PATH>` | Config file path. |
 | `-l, --layers` | Print Kanata layer names as JSON. |
@@ -107,5 +111,5 @@ kanman --port 10001 --config ~/.config/kanata/kanman.toml
 - Regex matching is case-sensitive and uses Rust's `regex` syntax.
 - A matching rule without a `layer` can still run its other actions.
 - Commands, fake keys, and mouse requests run once when entering a rule, not on every title change while the same rule remains active.
-- If no rule matches, kanman leaves the currently active Kanata layer unchanged.
+- If no rule matches, kanman switches to `default_layer` when configured; otherwise, it leaves the currently active Kanata layer unchanged.
 - If a Kanata request fails while watching, kanman logs the error and retries on the next focus change.
