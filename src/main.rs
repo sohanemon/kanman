@@ -2,13 +2,16 @@ mod config;
 mod kanata;
 mod wm;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use kanata::Kanata;
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 #[derive(Subcommand)]
@@ -132,6 +135,47 @@ fn run_cmd(cmd: String) {
     );
 }
 
+fn focus_window(
+    win: wm::Window,
+    config: &config::Config,
+    kanata: &mut Kanata,
+    last_window: &mut Option<wm::Window>,
+    last_rule: &mut Option<usize>,
+) {
+    log::info!("window: {win:?}");
+    let found = config::find(&config.rules, &win);
+    let entered = found != *last_rule;
+    let result = (|| -> Result<()> {
+        if let Some(previous) = (*last_rule).filter(|previous| Some(*previous) != found) {
+            if let Some(actions) = &config.rules[previous].on_leave {
+                run_actions(actions, kanata)?;
+            }
+        }
+        if let Some(i) = found {
+            let rule = &config.rules[i];
+            if let Some(layer) = &rule.layer {
+                kanata.change_layer(layer)?;
+            }
+            if entered {
+                if let Some(actions) = &rule.on_enter {
+                    run_actions(actions, kanata)?;
+                }
+            }
+        } else if let Some(layer) = &config.default_layer {
+            kanata.change_layer(layer)?;
+        }
+        Ok(())
+    })();
+    match result {
+        // NOTE: Stay alive if kanata restarts; retry on the next focus change.
+        Err(e) => log::error!("{e:#}"),
+        Ok(()) => {
+            *last_window = Some(win);
+            *last_rule = found;
+        }
+    }
+}
+
 fn run_actions(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
     if let Some(cmd) = &actions.cmd {
         run_cmd(cmd.clone());
@@ -140,6 +184,53 @@ fn run_actions(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
         kanata.fake_key(name, config::action(action)?)?;
     }
     Ok(())
+}
+
+enum AppEvent {
+    Window(wm::Window),
+    ConfigChanged,
+    ConfigWatchError(String),
+    ListenerStopped,
+}
+
+fn config_event_matches(event: &notify::Event, target: Option<&OsStr>) -> bool {
+    event.need_rescan()
+        || event.paths.is_empty()
+        || target.is_none_or(|name| {
+            event
+                .paths
+                .iter()
+                .any(|path| path.file_name() == Some(name))
+        })
+}
+
+fn watch_config(path: &Path, tx: mpsc::Sender<AppEvent>) -> Result<RecommendedWatcher> {
+    let target = path.file_name().map(ToOwned::to_owned);
+    // NOTE: Exclude access events so reading the config cannot retrigger a reload.
+    let notify_config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
+    let mut watcher = RecommendedWatcher::new(
+        move |result: notify::Result<notify::Event>| match result {
+            Ok(event) => {
+                if config_event_matches(&event, target.as_deref()) {
+                    let _ = tx.send(AppEvent::ConfigChanged);
+                }
+            }
+            Err(error) => {
+                let _ = tx.send(AppEvent::ConfigWatchError(error.to_string()));
+            }
+        },
+        notify_config,
+    )
+    .context("cannot create config watcher")?;
+    // NOTE: Watch the parent directory so atomic replace saves are observed too.
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    watcher
+        .watch(parent, RecursiveMode::NonRecursive)
+        .with_context(|| format!("cannot watch config directory {}", parent.display()))?;
+    Ok(watcher)
 }
 
 fn run() -> Result<()> {
@@ -174,49 +265,97 @@ fn run() -> Result<()> {
     } else {
         let wm = wm::Wm::detect()?;
         let path = args.config.unwrap_or_else(default_config);
-        let config = config::load(&path, &kanata.layer_names()?)?;
+        let layers = kanata.layer_names()?;
+        let mut loaded = config::ConfigFile::load(&path, &layers)?;
         println!("kanman: watching window focus (press Ctrl+C to stop)");
-        let mut last_window = None;
+        let (tx, rx) = mpsc::channel::<AppEvent>();
+        let listener_tx = tx.clone();
+        let listener = std::thread::spawn(move || {
+            let result = wm.listen(&mut |win| {
+                listener_tx
+                    .send(AppEvent::Window(win))
+                    .map_err(|_| anyhow::anyhow!("window event loop stopped"))?;
+                Ok(())
+            });
+            // NOTE: Signal the main loop because the config watcher keeps the channel open.
+            let _ = listener_tx.send(AppEvent::ListenerStopped);
+            result
+        });
+        let _watcher = watch_config(&path, tx)?;
+        let mut last_window: Option<wm::Window> = None;
         let mut last_rule = None;
-
-        wm.listen(&mut |win| {
-            if last_window.as_ref() == Some(&win) {
-                return Ok(());
-            }
-            log::info!("window: {win:?}");
-            let found = config::find(&config.rules, &win);
-            let entered = found != last_rule;
-            let result = (|| -> Result<()> {
-                if let Some(previous) = last_rule.filter(|previous| Some(*previous) != found) {
-                    if let Some(actions) = &config.rules[previous].on_leave {
-                        run_actions(actions, &mut kanata)?;
-                    }
-                }
-                if let Some(i) = found {
-                    let rule = &config.rules[i];
-                    if let Some(layer) = &rule.layer {
-                        kanata.change_layer(layer)?;
-                    }
-                    if entered {
-                        if let Some(actions) = &rule.on_enter {
-                            run_actions(actions, &mut kanata)?;
+        let mut last_reload_error: Option<String> = None;
+        let mut pending = None;
+        loop {
+            let event = match pending.take() {
+                Some(event) => event,
+                None => match rx.recv() {
+                    Ok(event) => event,
+                    Err(_) => bail!("event channel closed"),
+                },
+            };
+            match event {
+                AppEvent::ConfigChanged => {
+                    // NOTE: Coalesce save bursts so partially written files are not parsed.
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(AppEvent::ConfigChanged) => {}
+                            Ok(event) => {
+                                pending = Some(event);
+                                break;
+                            }
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => bail!("event channel closed"),
                         }
                     }
-                } else if let Some(layer) = &config.default_layer {
-                    kanata.change_layer(layer)?;
+                    match loaded.refresh(&path) {
+                        Ok(true) => {
+                            last_reload_error = None;
+                            log::info!("config reloaded: {}", path.display());
+                            if let Some(win) = last_window.take() {
+                                last_rule = None;
+                                focus_window(
+                                    win,
+                                    loaded.config(),
+                                    &mut kanata,
+                                    &mut last_window,
+                                    &mut last_rule,
+                                );
+                            }
+                        }
+                        Ok(false) => last_reload_error = None,
+                        Err(e) => {
+                            let msg =
+                                format!("config reload failed, keeping previous config: {e:#}");
+                            if last_reload_error.as_deref() != Some(&msg) {
+                                log::error!("{msg}");
+                                last_reload_error = Some(msg);
+                            }
+                        }
+                    }
                 }
-                Ok(())
-            })();
-            match result {
-                // Stay alive if kanata restarts; retry on the next focus change.
-                Err(e) => log::error!("{e:#}"),
-                Ok(()) => {
-                    last_window = Some(win);
-                    last_rule = found;
+                AppEvent::Window(win) => {
+                    if last_window.as_ref() == Some(&win) {
+                        continue;
+                    }
+                    focus_window(
+                        win,
+                        loaded.config(),
+                        &mut kanata,
+                        &mut last_window,
+                        &mut last_rule,
+                    );
+                }
+                AppEvent::ConfigWatchError(error) => log::error!("config watcher error: {error}"),
+                AppEvent::ListenerStopped => {
+                    return match listener.join() {
+                        Ok(Ok(())) => bail!("window listener stopped"),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => bail!("window listener panicked"),
+                    };
                 }
             }
-            Ok(())
-        })?;
+        }
     }
     Ok(())
 }
@@ -225,5 +364,53 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("kanman: {e:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notify_event(paths: &[&str]) -> notify::Event {
+        let mut event = notify::Event::new(notify::EventKind::Any);
+        for path in paths {
+            event = event.add_path(PathBuf::from(path));
+        }
+        event
+    }
+
+    #[test]
+    fn config_events_are_filtered_by_filename() {
+        let target = OsStr::new("kanman.toml");
+        assert!(config_event_matches(
+            &notify_event(&["/tmp/kanata/kanman.toml"]),
+            Some(target)
+        ));
+        assert!(!config_event_matches(
+            &notify_event(&["/tmp/kanata/other.toml"]),
+            Some(target)
+        ));
+        assert!(config_event_matches(
+            &notify_event(&["/tmp/kanata/kanman.toml.tmp", "/tmp/kanata/kanman.toml"]),
+            Some(target)
+        ));
+        assert!(config_event_matches(&notify_event(&[]), Some(target)));
+    }
+
+    #[test]
+    fn config_watcher_notifies_on_save() {
+        let dir = std::env::temp_dir().join(format!("kanman-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kanman.toml");
+        std::fs::write(&path, "default_layer = \"base\"\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _watcher = watch_config(&path, tx).unwrap();
+
+        std::fs::write(&path, "default_layer = \"web\"\n").unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            AppEvent::ConfigChanged
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

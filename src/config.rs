@@ -132,20 +132,51 @@ fn validate_actions(actions: &Actions) -> Result<()> {
     Ok(())
 }
 
-pub fn load(path: &Path, layers: &[String]) -> Result<Config> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+fn read(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             bail!(
                 "config {} does not exist; run `kanman init` to create a starter config",
                 path.display()
             );
         }
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot read config {}", path.display()));
+        Err(error) => Err(error).with_context(|| format!("cannot read config {}", path.display())),
+    }
+}
+
+pub struct ConfigFile {
+    config: Config,
+    text: String,
+    layers: Vec<String>,
+}
+
+impl ConfigFile {
+    pub fn load(path: &Path, layers: &[String]) -> Result<Self> {
+        let text = read(path)?;
+        let config = parse(&text, layers)?;
+        Ok(Self {
+            config,
+            text,
+            layers: layers.to_vec(),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Reload when the file contents change; invalid content keeps the previous config.
+    pub fn refresh(&mut self, path: &Path) -> Result<bool> {
+        let text = read(path)?;
+        if text == self.text {
+            return Ok(false);
         }
-    };
-    parse(&text, layers)
+        // NOTE: Record observed text before parsing so repeated polls do not re-log errors.
+        self.text = text;
+        self.config = parse(&self.text, &self.layers)?;
+        Ok(true)
+    }
 }
 
 /// Index of the first matching rule.
@@ -172,10 +203,31 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("kanman-missing-config-{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let Err(error) = load(&path, &[]) else {
+        let Err(error) = ConfigFile::load(&path, &[]) else {
             panic!("missing config should return an error");
         };
         assert!(error.to_string().contains("kanman init"));
+    }
+
+    #[test]
+    fn reload_keeps_old_config_on_invalid_file() {
+        let layers = vec!["base".to_string(), "web".to_string()];
+        let path =
+            std::env::temp_dir().join(format!("kanman-reload-config-{}.toml", std::process::id()));
+        std::fs::write(&path, "default_layer = \"base\"\n").unwrap();
+        let mut file = ConfigFile::load(&path, &layers).unwrap();
+        assert_eq!(file.config().default_layer.as_deref(), Some("base"));
+        assert!(!file.refresh(&path).unwrap());
+
+        std::fs::write(&path, "[[rules]]\nlayer = \"missing\"\n").unwrap();
+        assert!(file.refresh(&path).is_err());
+        assert_eq!(file.config().default_layer.as_deref(), Some("base"));
+        assert!(!file.refresh(&path).unwrap());
+
+        std::fs::write(&path, "default_layer = \"web\"\n").unwrap();
+        assert!(file.refresh(&path).unwrap());
+        assert_eq!(file.config().default_layer.as_deref(), Some("web"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

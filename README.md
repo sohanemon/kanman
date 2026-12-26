@@ -1,6 +1,6 @@
 # kanman
 
-An app-aware Kanata layer switcher for Linux. `kanman` watches the focused window and applies the first matching rule from a single TOML config file. Rules can switch layers and run commands or trigger Kanata fake keys when entered or left.
+An app-aware Kanata layer switcher for Linux. `kanman` watches the focused window and applies the first matching rule from a single TOML config file. Rules can switch layers and run commands or trigger Kanata fake keys when entered or left. Config changes are hot-reloaded while watching.
 
 Supports Hyprland, Sway, Niri, and X11. Kanata must be running with its TCP server enabled.
 
@@ -35,6 +35,8 @@ Kanman reads one configuration file. Without `--config`, it uses the first exist
 3. `$XDG_CONFIG_HOME/kanman/config.toml`
 
 If `XDG_CONFIG_HOME` is unset or empty, `~/.config` is used instead. If no config exists, normal startup exits with an error that suggests running `kanman init`. Run `kanman init` to create a starter file at the first path in the list; it will not overwrite an existing config. Use `kanman --config PATH init` to choose another path. The generated example rule is commented out, so it has no effect until enabled.
+
+While watching, kanman uses filesystem notifications to detect config changes without polling. Saving a valid config reloads it after a short debounce and immediately reapplies it to the currently focused window. If the saved config is invalid or unreadable, kanman logs the error and keeps the previous valid config.
 
 Rules are declared as `[[rules]]` tables and evaluated in order; the **first matching rule wins**. `class` and `title` are regular expressions matched against the focused window's class/app ID and title. Omit either field or set it to `"*"` to match any value. Set `default_layer` to the Kanata layer to activate whenever no rule matches; this avoids getting stuck in an app-specific layer after leaving that app. It must name a layer known to Kanata.
 
