@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use kanata_tcp_protocol::{ClientMessage, FakeKeyActionMessage, ServerMessage, ServerResponse};
 use serde_json::{json, Value};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -59,30 +60,45 @@ impl Kanata {
         Ok(())
     }
 
-    fn send(&mut self, msg: Value) -> Result<()> {
+    fn send(&mut self, msg: ClientMessage) -> Result<()> {
         self.drain()?;
+        let msg = serde_json::to_string(&msg)?;
         log::debug!("-> {msg}");
-        let line = format!("{msg}\n");
-        self.stream()?.write_all(line.as_bytes())?;
+        let mut line = msg.into_bytes();
+        line.push(b'\n');
+        self.stream()?.write_all(&line)?;
         Ok(())
     }
 
-    /// Send a request and wait for the reply with the given top-level key.
-    fn request(&mut self, name: &str, reply: &str) -> Result<Value> {
-        self.send(json!({ name: {} }))?;
+    /// Send a request and wait for the reply message.
+    fn request(&mut self, msg: ClientMessage) -> Result<ServerMessage> {
+        self.send(msg)?;
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             while let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=i).collect();
-                if let Ok(mut v) = serde_json::from_slice::<Value>(&line) {
-                    if let Some(body) = v.get_mut(reply) {
-                        return Ok(body.take());
+                // NOTE: Command acknowledgements use the "status" tag, not a message variant.
+                if let Ok(response) = serde_json::from_slice::<ServerResponse>(&line) {
+                    if let ServerResponse::Error { msg } = response {
+                        bail!("kanata error: {msg}");
                     }
+                    continue;
+                }
+                let Ok(parsed) = serde_json::from_slice::<ServerMessage>(&line) else {
+                    continue;
+                };
+                match parsed {
+                    ServerMessage::Error { msg } => bail!("kanata error: {msg}"),
+                    // NOTE: Skip async pushes (e.g. LayerChange) until the reply arrives.
+                    parsed @ (ServerMessage::LayerNames { .. }
+                    | ServerMessage::CurrentLayerName { .. }
+                    | ServerMessage::CurrentLayerInfo { .. }) => return Ok(parsed),
+                    _ => {}
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                bail!("timed out waiting for {reply}");
+                bail!("timed out waiting for kanata reply");
             }
             let s = self.stream()?;
             s.set_read_timeout(Some(left))?;
@@ -100,33 +116,91 @@ impl Kanata {
     }
 
     pub fn layer_names(&mut self) -> Result<Vec<String>> {
-        let v = self.request("RequestLayerNames", "LayerNames")?;
-        Ok(serde_json::from_value(v["names"].clone())?)
+        match self.request(ClientMessage::RequestLayerNames {})? {
+            ServerMessage::LayerNames { names } => Ok(names),
+            _ => bail!("unexpected kanata reply"),
+        }
     }
 
     pub fn current_layer_name(&mut self) -> Result<String> {
-        let v = self.request("RequestCurrentLayerName", "CurrentLayerName")?;
-        Ok(v["name"].as_str().context("missing layer name")?.to_owned())
+        match self.request(ClientMessage::RequestCurrentLayerName {})? {
+            ServerMessage::CurrentLayerName { name } => Ok(name),
+            _ => bail!("unexpected kanata reply"),
+        }
     }
 
     pub fn current_layer_info(&mut self) -> Result<Value> {
-        self.request("RequestCurrentLayerInfo", "CurrentLayerInfo")
+        match self.request(ClientMessage::RequestCurrentLayerInfo {})? {
+            ServerMessage::CurrentLayerInfo { name, cfg_text } => {
+                Ok(json!({ "name": name, "cfg_text": cfg_text }))
+            }
+            _ => bail!("unexpected kanata reply"),
+        }
     }
 
     pub fn change_layer(&mut self, layer: &str) -> Result<()> {
         if self.current_layer_name()? != layer {
-            self.send(json!({ "ChangeLayer": { "new": layer } }))?;
+            self.send(ClientMessage::ChangeLayer { new: layer.into() })?;
             log::info!("switched to layer '{layer}'");
         }
         Ok(())
     }
 
-    pub fn fake_key(&mut self, name: &str, action: &str) -> Result<()> {
-        self.send(json!({ "ActOnFakeKey": { "name": name, "action": action } }))
+    pub fn fake_key(&mut self, name: &str, action: FakeKeyActionMessage) -> Result<()> {
+        self.send(ClientMessage::ActOnFakeKey {
+            name: name.into(),
+            action,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    #[test]
+    fn wire_format_matches_kanata_protocol() {
+        let encode = |m: ClientMessage| serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            encode(ClientMessage::RequestLayerNames {}),
+            r#"{"RequestLayerNames":{}}"#
+        );
+        assert_eq!(
+            encode(ClientMessage::ChangeLayer { new: "web".into() }),
+            r#"{"ChangeLayer":{"new":"web"}}"#
+        );
+        assert_eq!(
+            encode(ClientMessage::ActOnFakeKey {
+                name: "k".into(),
+                action: FakeKeyActionMessage::Tap,
+            }),
+            r#"{"ActOnFakeKey":{"name":"k","action":"Tap"}}"#
+        );
+        let reply: ServerMessage =
+            serde_json::from_str(r#"{"LayerNames":{"names":["base","web"]}}"#).unwrap();
+        assert!(matches!(reply, ServerMessage::LayerNames { names } if names == ["base", "web"]));
     }
 
-    /// Not supported by kanata on Linux yet.
-    pub fn set_mouse(&mut self, x: i32, y: i32) -> Result<()> {
-        self.send(json!({ "SetMouse": { "x": x, "y": y } }))
+    #[test]
+    fn request_surfaces_kanata_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("RequestCurrentLayerName"));
+            let mut stream = stream;
+            stream
+                .write_all(b"{\"status\":\"Error\",\"msg\":\"nope\"}\n")
+                .unwrap();
+        });
+        let mut kanata = Kanata::new(addr);
+        let err = kanata.current_layer_name().unwrap_err();
+        assert!(err.to_string().contains("nope"));
+        server.join().unwrap();
     }
 }

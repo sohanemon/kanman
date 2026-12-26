@@ -238,12 +238,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanata-tcp-protocol"
+version = "1.1131.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b76b0b45e86eff166890eb296e64d6d4c3fe992ac43a5c3a92bee1e473be88a"
+dependencies = [
+ "serde",
+ "serde_derive",
+ "serde_json",
+]
+
+[[package]]
 name = "kanman"
 version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "kanata-tcp-protocol",
  "log",
  "regex",
  "serde",

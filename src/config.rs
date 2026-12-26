@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use kanata_tcp_protocol::FakeKeyActionMessage;
 use regex::Regex;
 use serde::Deserialize;
 use std::path::Path;
@@ -19,9 +20,15 @@ struct RawRule {
     class: Option<String>,
     title: Option<String>,
     layer: Option<String>,
-    cmd: Option<String>,
-    fake_key: Option<(String, String)>,
-    set_mouse: Option<(i32, i32)>,
+    on_enter: Option<Actions>,
+    on_leave: Option<Actions>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Actions {
+    pub cmd: Option<String>,
+    pub fake_key: Option<(String, String)>,
 }
 
 pub struct Config {
@@ -33,16 +40,19 @@ pub struct Rule {
     class: Option<Regex>,
     title: Option<Regex>,
     pub layer: Option<String>,
-    pub cmd: Option<String>,
-    pub fake_key: Option<(String, String)>,
-    pub set_mouse: Option<(i32, i32)>,
+    pub on_enter: Option<Actions>,
+    pub on_leave: Option<Actions>,
 }
 
-pub fn action(input: &str) -> Result<&'static str> {
-    ["Press", "Release", "Tap", "Toggle"]
-        .into_iter()
-        .find(|a| a.eq_ignore_ascii_case(input))
-        .with_context(|| format!("invalid action '{input}', use Press, Release, Tap or Toggle"))
+pub fn action(input: &str) -> Result<FakeKeyActionMessage> {
+    use FakeKeyActionMessage::*;
+    match input.to_ascii_lowercase().as_str() {
+        "press" => Ok(Press),
+        "release" => Ok(Release),
+        "tap" => Ok(Tap),
+        "toggle" => Ok(Toggle),
+        _ => bail!("invalid action '{input}', use Press, Release, Tap or Toggle"),
+    }
 }
 
 fn pattern(p: Option<String>) -> Result<Option<Regex>> {
@@ -71,40 +81,55 @@ pub fn parse(text: &str, layers: &[String]) -> Result<Config> {
     })
 }
 
-fn rule(mut r: RawRule, layers: &[String]) -> Result<Rule> {
+fn rule(r: RawRule, layers: &[String]) -> Result<Rule> {
     if r.class.is_none()
         && r.title.is_none()
         && r.layer.is_none()
-        && r.cmd.is_none()
-        && r.fake_key.is_none()
-        && r.set_mouse.is_none()
+        && r.on_enter.is_none()
+        && r.on_leave.is_none()
     {
         bail!("must define at least one rule field");
     }
-    for value in [&r.class, &r.title, &r.layer, &r.cmd].into_iter().flatten() {
+    for value in [&r.class, &r.title, &r.layer].into_iter().flatten() {
         if value.trim().is_empty() {
             bail!("string fields must not be blank");
         }
+    }
+    for actions in [&r.on_enter, &r.on_leave].into_iter().flatten() {
+        validate_actions(actions)?;
     }
     if let Some(l) = &r.layer {
         if !layers.contains(l) {
             bail!("layer '{l}' is not defined in kanata (see --layers)");
         }
     }
-    if let Some((name, a)) = &mut r.fake_key {
-        if name.trim().is_empty() {
-            bail!("fake key name must not be blank");
-        }
-        *a = action(a)?.to_owned();
-    }
     Ok(Rule {
         class: pattern(r.class)?,
         title: pattern(r.title)?,
         layer: r.layer,
-        cmd: r.cmd,
-        fake_key: r.fake_key,
-        set_mouse: r.set_mouse,
+        on_enter: r.on_enter,
+        on_leave: r.on_leave,
     })
+}
+
+fn validate_actions(actions: &Actions) -> Result<()> {
+    if actions.cmd.is_none() && actions.fake_key.is_none() {
+        bail!("action block must define cmd or fake_key");
+    }
+    if actions
+        .cmd
+        .as_ref()
+        .is_some_and(|cmd| cmd.trim().is_empty())
+    {
+        bail!("command must not be blank");
+    }
+    if let Some((name, action_name)) = &actions.fake_key {
+        if name.trim().is_empty() {
+            bail!("fake key name must not be blank");
+        }
+        action(action_name)?;
+    }
+    Ok(())
 }
 
 pub fn load(path: &Path, layers: &[String]) -> Result<Config> {
@@ -163,7 +188,8 @@ mod tests {
                 [[rules]]
                 class = "fire"
                 layer = "web"
-                cmd = "notify-send focused"
+                on_enter = { cmd = "notify-send focused" }
+                on_leave = { fake_key = ["browser-key", "release"] }
 
             "#,
             &layers,
@@ -176,12 +202,32 @@ mod tests {
         assert_eq!(config.default_layer.as_deref(), Some("base"));
         assert_eq!(find(&config.rules, &win("firefox")), Some(0));
         assert_eq!(find(&config.rules, &win("kitty")), None);
+        assert_eq!(
+            config.rules[0].on_enter.as_ref().unwrap().cmd.as_deref(),
+            Some("notify-send focused")
+        );
+        assert_eq!(
+            config.rules[0]
+                .on_leave
+                .as_ref()
+                .unwrap()
+                .fake_key
+                .as_ref()
+                .unwrap()
+                .1,
+            "release"
+        );
+        assert_eq!(action("TaP").unwrap(), FakeKeyActionMessage::Tap);
         for bad in [
             "[[rules]]\n",
             "default_layer = \"missing\"\n",
             "[[rules]]\nlayer = \"missing\"\n",
             "[[rules]]\nunknown = \"field\"\n",
-            "[[rules]]\ncmd = \"\"\n",
+            "[[rules]]\non_enter = {}\n",
+            "[[rules]]\non_enter = { cmd = \"\" }\n",
+            "[[rules]]\ncmd = \"legacy command\"\n",
+            "[[rules]]\nfake_key = [\"key\", \"tap\"]\n",
+            "[[rules]]\nset_mouse = [0, 0]\n",
         ] {
             assert!(parse(bad, &layers).is_err(), "{bad}");
         }

@@ -40,8 +40,6 @@ struct Args {
     /// Log everything
     #[arg(short, long)]
     debug: bool,
-    #[arg(long, num_args = 2, value_names = ["X", "Y"], allow_negative_numbers = true)]
-    set_mouse: Option<Vec<i32>>,
     #[arg(long)]
     current_layer_name: bool,
     #[arg(long)]
@@ -100,6 +98,8 @@ fn init_config(path: &Path) -> Result<()> {
 # [[rules]]
 # class = "^firefox$"
 # layer = "web"
+# on_enter = { cmd = "notify-send 'Entered Firefox'" }
+# on_leave = { cmd = "notify-send 'Left Firefox'" }
 "#;
     if let Some(parent) = path
         .parent()
@@ -132,6 +132,16 @@ fn run_cmd(cmd: String) {
     );
 }
 
+fn run_actions(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
+    if let Some(cmd) = &actions.cmd {
+        run_cmd(cmd.clone());
+    }
+    if let Some((name, action)) = &actions.fake_key {
+        kanata.fake_key(name, config::action(action)?)?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let args = Args::parse();
     let level = match (args.quiet, args.debug, args.log_level) {
@@ -152,8 +162,6 @@ fn run() -> Result<()> {
         println!("{}", serde_json::to_string(&kanata.layer_names()?)?);
     } else if let Some(layer) = &args.change_layer {
         kanata.change_layer(layer)?;
-    } else if let Some(p) = &args.set_mouse {
-        kanata.set_mouse(p[0], p[1])?;
     } else if let Some(k) = &args.fake_key {
         kanata.fake_key(&k[0], config::action(&k[1])?)?;
     } else if args.current_layer_name {
@@ -178,29 +186,27 @@ fn run() -> Result<()> {
             log::info!("window: {win:?}");
             let found = config::find(&config.rules, &win);
             let entered = found != last_rule;
-            let result = if let Some(i) = found {
-                let rule = &config.rules[i];
-                if let Some(layer) = &rule.layer {
+            let result = (|| -> Result<()> {
+                if let Some(previous) = last_rule.filter(|previous| Some(*previous) != found) {
+                    if let Some(actions) = &config.rules[previous].on_leave {
+                        run_actions(actions, &mut kanata)?;
+                    }
+                }
+                if let Some(i) = found {
+                    let rule = &config.rules[i];
+                    if let Some(layer) = &rule.layer {
+                        kanata.change_layer(layer)?;
+                    }
+                    if entered {
+                        if let Some(actions) = &rule.on_enter {
+                            run_actions(actions, &mut kanata)?;
+                        }
+                    }
+                } else if let Some(layer) = &config.default_layer {
                     kanata.change_layer(layer)?;
                 }
-                // Actions run on entering a rule, not on every title change.
-                if entered {
-                    if let Some(cmd) = &rule.cmd {
-                        run_cmd(cmd.clone());
-                    }
-                    if let Some((name, action)) = &rule.fake_key {
-                        kanata.fake_key(name, action)?;
-                    }
-                    if let Some((x, y)) = rule.set_mouse {
-                        kanata.set_mouse(x, y)?;
-                    }
-                }
                 Ok(())
-            } else if let Some(layer) = &config.default_layer {
-                kanata.change_layer(layer)
-            } else {
-                Ok(())
-            };
+            })();
             match result {
                 // Stay alive if kanata restarts; retry on the next focus change.
                 Err(e) => log::error!("{e:#}"),

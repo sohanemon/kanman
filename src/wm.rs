@@ -23,6 +23,12 @@ impl Window {
     }
 }
 
+impl Default for Window {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
 type OnFocus<'a> = dyn FnMut(Window) -> Result<()> + 'a;
 
 pub enum Wm {
@@ -61,18 +67,8 @@ impl Wm {
         match self {
             Wm::Hyprland { cmd, .. } => hyprland_window(cmd),
             Wm::Niri(path) => niri_window(path),
-            Wm::Sway(path) => {
-                let mut s = connect(path)?;
-                i3_send(&mut s, 4, b"")?;
-                let (_, tree) = i3_read(&mut s)?;
-                Ok(sway_focused(&tree).unwrap_or_else(|| Window::new(None, None)))
-            }
-            Wm::X11 => {
-                let (conn, screen) = x11rb::connect(None)?;
-                let root = conn.setup().roots[screen].root;
-                let atoms = X11Atoms::new(&conn)?;
-                Ok(x11_window(&conn, root, &atoms).unwrap_or_else(|_| Window::new(None, None)))
-            }
+            Wm::Sway(path) => sway_window(path),
+            Wm::X11 => Ok(X11Context::connect()?.window().unwrap_or_default()),
         }
     }
 
@@ -110,16 +106,16 @@ impl Wm {
                 }
             }
             Wm::X11 => {
-                let (conn, screen) = x11rb::connect(None)?;
-                let root = conn.setup().roots[screen].root;
-                let atoms = X11Atoms::new(&conn)?;
+                let x11 = X11Context::connect()?;
                 let mask = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
-                conn.change_window_attributes(root, &mask)?.check()?;
+                x11.conn
+                    .change_window_attributes(x11.root, &mask)?
+                    .check()?;
                 loop {
-                    if let Event::PropertyNotify(e) = conn.wait_for_event()? {
-                        if e.atom == atoms.active {
-                            // The window can vanish between the event and the query.
-                            if let Ok(w) = x11_window(&conn, root, &atoms) {
+                    if let Event::PropertyNotify(e) = x11.conn.wait_for_event()? {
+                        if e.atom == x11.atoms.active {
+                            // NOTE: The window can vanish between the event and the query.
+                            if let Ok(w) = x11.window() {
                                 on_focus(w)?;
                             }
                         }
@@ -152,6 +148,13 @@ fn niri_window(path: &str) -> Result<Window> {
     let v: Value = serde_json::from_str(&line).unwrap_or_default();
     let w = &v["Ok"]["FocusedWindow"];
     Ok(Window::new(w["app_id"].as_str(), w["title"].as_str()))
+}
+
+fn sway_window(path: &str) -> Result<Window> {
+    let mut s = connect(path)?;
+    i3_send(&mut s, 4, b"")?;
+    let (_, tree) = i3_read(&mut s)?;
+    Ok(sway_focused(&tree).unwrap_or_default())
 }
 
 fn i3_send(s: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<()> {
@@ -189,6 +192,25 @@ fn sway_focused(node: &Value) -> Option<Window> {
 struct X11Atoms {
     active: u32,
     name: u32,
+}
+
+struct X11Context {
+    conn: RustConnection,
+    root: u32,
+    atoms: X11Atoms,
+}
+
+impl X11Context {
+    fn connect() -> Result<Self> {
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = conn.setup().roots[screen].root;
+        let atoms = X11Atoms::new(&conn)?;
+        Ok(Self { conn, root, atoms })
+    }
+
+    fn window(&self) -> Result<Window> {
+        x11_window(&self.conn, self.root, &self.atoms)
+    }
 }
 
 impl X11Atoms {

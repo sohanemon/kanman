@@ -1,6 +1,6 @@
 # kanman
 
-An app-aware Kanata layer switcher for Linux. `kanman` watches the focused window and applies the first matching rule from a single TOML config file. Rules can switch layers, run a command, trigger a Kanata fake key, or send a mouse-position request.
+An app-aware Kanata layer switcher for Linux. `kanman` watches the focused window and applies the first matching rule from a single TOML config file. Rules can switch layers and run commands or trigger Kanata fake keys when entered or left.
 
 Supports Hyprland, Sway, Niri, and X11. Kanata must be running with its TCP server enabled.
 
@@ -44,9 +44,8 @@ default_layer = "default"
 [[rules]]
 class = "firefox"
 layer = "web"
-cmd = "notify-send 'Browser focused'"
-fake_key = ["browser-key", "Tap"]
-set_mouse = [800, 450]
+on_enter = { cmd = "notify-send 'Browser focused'", fake_key = ["browser-key", "Tap"] }
+on_leave = { fake_key = ["browser-key", "Release"] }
 
 [[rules]]
 title = "^Terminal.*"
@@ -61,11 +60,10 @@ Available fields:
 | `class` | string | Regex for the application class/app ID; omitted or `"*"` matches any. |
 | `title` | string | Regex for the window title; omitted or `"*"` matches any. |
 | `layer` | string | Kanata layer to activate. Must be a layer known to Kanata. |
-| `cmd` | string | Shell command to run in the background when entering this rule. |
-| `fake_key` | `["KEY_NAME", "ACTION"]` | Kanata fake key action: `Press`, `Release`, `Tap`, or `Toggle` (case-insensitive). |
-| `set_mouse` | `[x, y]` | Request a mouse move through Kanata. Kanata does not currently support this on Linux. |
+| `on_enter` | table | Actions to run when this rule becomes active. Supports `cmd` and `fake_key`. |
+| `on_leave` | table | Actions to run when this rule stops matching. Supports `cmd` and `fake_key`. |
 
-Each rule must set at least one field. Unknown fields and blank strings are rejected. Commands run through `sh -c`; only use config files you trust.
+Each rule must set at least one field. Unknown fields and blank strings are rejected. Action tables must contain `cmd` or `fake_key`; fake-key actions are `Press`, `Release`, `Tap`, or `Toggle` (case-insensitive). Commands run through `sh -c`; only use config files you trust. `on_leave` runs when focus moves to a different rule or to no matching rule; it does not run for title changes that keep the same rule active.
 
 ## Kanata setup
 
@@ -89,7 +87,6 @@ With no one-shot option or subcommand, kanman starts watching focus changes and 
 | `--current-layer-name` | Print the current layer name. |
 | `--current-layer-info` | Print detailed current-layer information. |
 | `--fake-key <KEY_NAME> <ACTION>` | Trigger a fake key action. |
-| `--set-mouse <X> <Y>` | Send a mouse-position request. |
 | `-w, --current-window-info [SECONDS]` | Print focused-window class and title, optionally after a delay. |
 | `--log-level <LEVEL>` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` (default: `WARNING`). |
 | `-q, --quiet` | Log errors only. |
@@ -110,6 +107,6 @@ kanman --port 10001 --config ~/.config/kanata/kanman.toml
 
 - Regex matching is case-sensitive and uses Rust's `regex` syntax.
 - A matching rule without a `layer` can still run its other actions.
-- Commands, fake keys, and mouse requests run once when entering a rule, not on every title change while the same rule remains active.
+- `on_enter` runs once when a rule becomes active; `on_leave` runs once when focus leaves it. Title changes that keep the same rule active do not trigger either.
 - If no rule matches, kanman switches to `default_layer` when configured; otherwise, it leaves the currently active Kanata layer unchanged.
 - If a Kanata request fails while watching, kanman logs the error and retries on the next focus change.
