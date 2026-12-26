@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Overrides = BTreeMap<String, BTreeMap<String, String>>;
 
@@ -231,14 +232,34 @@ fn validate_action(action: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn render(source: &str, overrides: &Overrides) -> Result<String> {
-    if overrides.is_empty() {
-        return Ok(source.to_owned());
+fn include_path(source: &str, form: &Expr, root_path: &Path) -> Result<Option<PathBuf>> {
+    let Some(parts) = children(form) else {
+        return Ok(None);
+    };
+    if parts.first().and_then(|part| value(source, part)) != Some("include") {
+        return Ok(None);
     }
-    let forms = parse_all(source).context("cannot parse main Kanata config")?;
-    let mut maps: BTreeMap<String, &Expr> = BTreeMap::new();
-    for form in &forms {
-        let Some(parts) = children(form) else {
+    if parts.len() != 2 {
+        bail!("each top-level include must contain exactly one file path");
+    }
+    let path = value(source, &parts[1]).context("include path must be an atom or string")?;
+    let path = Path::new(path);
+    Ok(Some(if path.is_absolute() {
+        path.to_owned()
+    } else {
+        root_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(path)
+    }))
+}
+
+fn map_names(source: &str, label: &str) -> Result<BTreeMap<String, Expr>> {
+    let forms = parse_all(source).with_context(|| format!("cannot parse Kanata config {label}"))?;
+    let mut maps = BTreeMap::new();
+    for form in forms {
+        let Some(parts) = children(&form) else {
             continue;
         };
         if parts.first().and_then(|part| value(source, part)) != Some("deflayermap") {
@@ -249,23 +270,37 @@ pub fn render(source: &str, overrides: &Overrides) -> Result<String> {
         };
         if let Some(layer) = layer_parts.first().and_then(|part| value(source, part)) {
             if maps.insert(layer.to_owned(), form).is_some() {
-                bail!("layer '{layer}' has multiple deflayermap blocks in the main file");
+                bail!("layer '{layer}' has multiple deflayermap blocks in {label}");
             }
         }
     }
+    Ok(maps)
+}
 
+fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+    edits.sort_by_key(|(start, _, _)| *start);
+    let mut output = source.to_owned();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        output.replace_range(start..end, &replacement);
+    }
+    output
+}
+
+fn patch_source(source: &str, overrides: &Overrides, label: &str) -> Result<String> {
+    if overrides.is_empty() {
+        return Ok(source.to_owned());
+    }
+    let maps = map_names(source, label)?;
     let mut edits = Vec::new();
     for (layer, keys) in overrides {
-        let form = maps.get(layer).ok_or_else(|| {
-            anyhow::anyhow!(
-                "layer '{layer}' has no deflayermap in the main Kanata file; included files are not supported"
-            )
-        })?;
+        let form = maps
+            .get(layer)
+            .ok_or_else(|| anyhow::anyhow!("layer '{layer}' has no deflayermap in {label}"))?;
         let parts = children(form).expect("deflayermap is a list");
         let mut existing = BTreeMap::new();
         let entries = &parts[2..];
         if !entries.len().is_multiple_of(2) {
-            bail!("deflayermap '{layer}' has an unmatched key/action entry");
+            bail!("deflayermap '{layer}' has an unmatched key/action entry in {label}");
         }
         for index in (0..entries.len()).step_by(2) {
             let key = value(source, &entries[index])
@@ -296,13 +331,158 @@ pub fn render(source: &str, overrides: &Overrides) -> Result<String> {
             ));
         }
     }
+    Ok(apply_edits(source, edits))
+}
 
-    edits.sort_by_key(|(start, _, _)| *start);
-    let mut output = source.to_owned();
-    for (start, end, replacement) in edits.into_iter().rev() {
-        output.replace_range(start..end, &replacement);
+fn rewrite_includes(source: &str, replacements: &BTreeMap<usize, String>) -> Result<String> {
+    let forms = parse_all(source).context("cannot parse main Kanata config")?;
+    let mut edits = Vec::new();
+    for form in &forms {
+        if replacements.contains_key(&form.start) {
+            edits.push((form.start, form.end, replacements[&form.start].clone()));
+        }
     }
-    Ok(output)
+    Ok(apply_edits(source, edits))
+}
+
+#[derive(Debug)]
+pub struct RenderedConfig {
+    pub root: String,
+    pub includes: Vec<(String, String)>,
+    pub source_files: BTreeMap<PathBuf, String>,
+    pub include_dir: Option<PathBuf>,
+}
+
+pub fn render_project(
+    source_path: &Path,
+    overrides: &Overrides,
+    include_dir_name: &str,
+) -> Result<RenderedConfig> {
+    let root_source = std::fs::read_to_string(source_path)
+        .with_context(|| format!("cannot read Kanata config {}", source_path.display()))?;
+    let root_forms = parse_all(&root_source).context("cannot parse main Kanata config")?;
+    let mut source_files = BTreeMap::from([(source_path.to_owned(), root_source.clone())]);
+    let mut include_files = Vec::new();
+    let mut replacements = BTreeMap::new();
+    let mut seen_paths = std::collections::BTreeSet::new();
+
+    for form in &root_forms {
+        let Some(include_path) = include_path(&root_source, form, source_path)? else {
+            continue;
+        };
+        if !include_path.exists() {
+            continue;
+        }
+        let canonical = include_path.canonicalize().with_context(|| {
+            format!(
+                "cannot resolve included Kanata config {}",
+                include_path.display()
+            )
+        })?;
+        if !seen_paths.insert(canonical.clone()) {
+            bail!(
+                "Kanata config {} is included more than once",
+                canonical.display()
+            );
+        }
+        let text = std::fs::read_to_string(&canonical).with_context(|| {
+            format!("cannot read included Kanata config {}", canonical.display())
+        })?;
+        let included_forms = parse_all(&text).with_context(|| {
+            format!(
+                "cannot parse included Kanata config {}",
+                canonical.display()
+            )
+        })?;
+        if included_forms.iter().any(|included_form| {
+            children(included_form)
+                .and_then(|parts| parts.first())
+                .and_then(|first| value(&text, first))
+                == Some("include")
+        }) {
+            bail!("nested includes are not supported: {}", canonical.display());
+        }
+        let output_name = format!("include-{}.kbd", include_files.len());
+        let replacement_path = format!("{include_dir_name}/{output_name}");
+        replacements.insert(form.start, format!("(include \"{replacement_path}\")"));
+        source_files.insert(canonical.clone(), text.clone());
+        include_files.push((output_name, canonical, text));
+    }
+
+    let mut layer_owners = BTreeMap::new();
+    let mut all_sources = vec![(source_path.to_owned(), root_source.clone())];
+    all_sources.extend(
+        include_files
+            .iter()
+            .map(|(_, path, text)| (path.clone(), text.clone())),
+    );
+    for (index, (path, text)) in all_sources.iter().enumerate() {
+        for layer in map_names(text, &path.display().to_string())?.into_keys() {
+            if let Some(previous) = layer_owners.insert(layer.clone(), index) {
+                bail!(
+                    "layer '{layer}' has deflayermap blocks in both {} and {}",
+                    all_sources[previous].0.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let mut overrides_by_file = vec![Overrides::new(); all_sources.len()];
+    for (layer, keys) in overrides {
+        let owner = layer_owners.get(layer).ok_or_else(|| {
+            anyhow::anyhow!("layer '{layer}' has no deflayermap in the main file or included files")
+        })?;
+        overrides_by_file[*owner].insert(layer.clone(), keys.clone());
+    }
+
+    let rewritten_root = rewrite_includes(&root_source, &replacements)?;
+    let root = patch_source(
+        &rewritten_root,
+        &overrides_by_file[0],
+        &format!("main Kanata file {}", source_path.display()),
+    )?;
+    let mut output_includes = Vec::new();
+    for (index, (output_name, path, text)) in include_files.into_iter().enumerate() {
+        let patched = patch_source(
+            &text,
+            &overrides_by_file[index + 1],
+            &format!("included Kanata file {}", path.display()),
+        )?;
+        output_includes.push((output_name, patched));
+    }
+
+    let include_dir = (!output_includes.is_empty()).then(|| {
+        source_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(include_dir_name)
+    });
+    Ok(RenderedConfig {
+        root,
+        includes: output_includes,
+        source_files,
+        include_dir,
+    })
+}
+
+pub fn included_paths(source_path: &Path) -> Result<Vec<PathBuf>> {
+    let source = std::fs::read_to_string(source_path)
+        .with_context(|| format!("cannot read Kanata config {}", source_path.display()))?;
+    let forms = parse_all(&source).context("cannot parse main Kanata config")?;
+    let mut paths = Vec::new();
+    for form in &forms {
+        if let Some(path) = include_path(&source, form, source_path)? {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+#[cfg(test)]
+fn render(source: &str, overrides: &Overrides) -> Result<String> {
+    patch_source(source, overrides, "main Kanata file")
 }
 
 pub fn generated_path(source: &Path) -> PathBuf {
@@ -313,11 +493,112 @@ pub fn generated_path(source: &Path) -> PathBuf {
         .join("kanman.generated.kbd")
 }
 
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
+const GENERATED_INCLUDE_MARKER: &str = ".kanman-generated";
+const GENERATED_INCLUDE_MARKER_CONTENT: &str = "kanman generated includes v1\n";
+
+pub fn next_include_dir_name() -> String {
+    let sequence = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    format!(
+        ".kanman-generated-includes-{}-{sequence}",
+        std::process::id()
+    )
+}
+
+pub fn write_project(path: &Path, rendered: &RenderedConfig) -> Result<Option<PathBuf>> {
+    let mut sidecar_dir = None;
+    if let Some(include_dir) = &rendered.include_dir {
+        let parent = include_dir
+            .parent()
+            .context("include directory has no parent")?;
+        let directory_name = include_dir
+            .file_name()
+            .context("include directory has no name")?;
+        let temp_dir = parent.join(format!(".{}.tmp", directory_name.to_string_lossy()));
+        std::fs::create_dir(&temp_dir).with_context(|| {
+            format!(
+                "cannot create temporary generated include directory {}",
+                temp_dir.display()
+            )
+        })?;
+        let result = (|| -> Result<()> {
+            std::fs::write(
+                temp_dir.join(GENERATED_INCLUDE_MARKER),
+                GENERATED_INCLUDE_MARKER_CONTENT,
+            )?;
+            for (name, contents) in &rendered.includes {
+                let output = temp_dir.join(name);
+                std::fs::write(&output, contents).with_context(|| {
+                    format!("cannot write generated include {}", output.display())
+                })?;
+            }
+            std::fs::rename(&temp_dir, include_dir).with_context(|| {
+                format!(
+                    "cannot install generated include directory {}",
+                    include_dir.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(error);
+        }
+        sidecar_dir = Some(include_dir.clone());
+    }
+    if let Err(error) = write_atomic(path, &rendered.root) {
+        if let Some(include_dir) = &sidecar_dir {
+            let _ = std::fs::remove_dir_all(include_dir);
+        }
+        return Err(error);
+    }
+    Ok(sidecar_dir)
+}
+
+pub fn sidecar_dir(path: &Path, contents: &str) -> Option<PathBuf> {
+    let forms = parse_all(contents).ok()?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    forms.iter().find_map(|form| {
+        let include = include_path(contents, form, path).ok().flatten()?;
+        let dir = include.parent()?;
+        let name = dir.file_name()?.to_str()?;
+        (dir.parent() == Some(parent)
+            && name.starts_with(".kanman-generated-includes-")
+            && is_generated_include_dir(dir))
+        .then(|| dir.to_owned())
+    })
+}
+
+fn is_generated_include_dir(path: &Path) -> bool {
+    std::fs::read_to_string(path.join(GENERATED_INCLUDE_MARKER))
+        .is_ok_and(|contents| contents == GENERATED_INCLUDE_MARKER_CONTENT)
+}
+
+pub fn cleanup_sidecar(path: &Path) -> Result<()> {
+    if !is_generated_include_dir(path) {
+        return Ok(());
+    }
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "cannot remove generated include directory {}",
+                path.display()
+            )
+        }),
+    }
+}
+
 pub struct GeneratedConfig {
     source_path: PathBuf,
-    source_text: String,
+    source_files: BTreeMap<PathBuf, String>,
     generated_path: PathBuf,
     generated_text: Option<String>,
+    active_include_dir: Option<PathBuf>,
     active_overrides: Overrides,
     reload_file_active: bool,
     initialized: bool,
@@ -329,8 +610,8 @@ impl GeneratedConfig {
     }
 
     pub fn open(source_path: &Path) -> Result<Self> {
-        let source_text = std::fs::read_to_string(source_path)
-            .with_context(|| format!("cannot read Kanata config {}", source_path.display()))?;
+        let source_files =
+            render_project(source_path, &Overrides::new(), &next_include_dir_name())?.source_files;
         let generated_path = generated_path(source_path);
         let generated_text = match std::fs::read_to_string(&generated_path) {
             Ok(text) => Some(text),
@@ -344,11 +625,15 @@ impl GeneratedConfig {
                 });
             }
         };
+        let active_include_dir = generated_text
+            .as_deref()
+            .and_then(|text| sidecar_dir(&generated_path, text));
         Ok(Self {
             source_path: source_path.to_owned(),
-            source_text,
+            source_files,
             generated_path,
             generated_text,
+            active_include_dir,
             active_overrides: Overrides::new(),
             reload_file_active: false,
             initialized: false,
@@ -362,17 +647,17 @@ impl GeneratedConfig {
         force: bool,
         reload: impl FnOnce(bool, &Path) -> Result<()>,
     ) -> Result<bool> {
-        let source_text = std::fs::read_to_string(source_path)
-            .with_context(|| format!("cannot read Kanata config {}", source_path.display()))?;
+        let include_dir_name = next_include_dir_name();
+        let rendered = render_project(source_path, overrides, &include_dir_name)?;
         let path_changed = source_path != self.source_path;
         let force = force || !self.initialized;
-        let content_changed = source_text != self.source_text;
+        let content_changed = rendered.source_files != self.source_files;
         let overrides_changed = overrides != &self.active_overrides;
         if !force && !path_changed && !content_changed && !overrides_changed {
             return Ok(false);
         }
         let next_generated_path = generated_path(source_path);
-        let candidate = render(&source_text, overrides)?;
+        let candidate = rendered.root.clone();
         let backup = if next_generated_path == self.generated_path {
             self.generated_text.clone()
         } else {
@@ -389,11 +674,11 @@ impl GeneratedConfig {
                 }
             }
         };
-        write_atomic(&next_generated_path, &candidate)?;
+        let new_include_dir = write_project(&next_generated_path, &rendered)?;
         let use_file_reload = force || path_changed || !self.reload_file_active;
         if let Err(error) = reload(use_file_reload, &next_generated_path) {
-            let rollback = match backup {
-                Some(previous) => write_atomic(&next_generated_path, &previous),
+            let rollback = match &backup {
+                Some(previous) => write_atomic(&next_generated_path, previous),
                 None => match std::fs::remove_file(&next_generated_path) {
                     Ok(()) => Ok(()),
                     Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
@@ -402,6 +687,9 @@ impl GeneratedConfig {
                     Err(remove_error) => Err(remove_error.into()),
                 },
             };
+            if let Some(include_dir) = &new_include_dir {
+                let _ = cleanup_sidecar(include_dir);
+            }
             if let Err(rollback_error) = rollback {
                 return Err(error).context(format!(
                     "reload failed and generated config rollback also failed: {rollback_error:#}"
@@ -409,10 +697,18 @@ impl GeneratedConfig {
             }
             return Err(error).context("kanata rejected generated config; restored previous file");
         }
+        if let Some(include_dir) = self.active_include_dir.as_deref() {
+            if Some(include_dir) != new_include_dir.as_deref() {
+                if let Err(error) = cleanup_sidecar(include_dir) {
+                    log::warn!("{error:#}");
+                }
+            }
+        }
         self.source_path = source_path.to_owned();
-        self.source_text = source_text;
+        self.source_files = rendered.source_files;
         self.generated_path = next_generated_path;
         self.generated_text = Some(candidate);
+        self.active_include_dir = new_include_dir;
         self.active_overrides = overrides.clone();
         self.reload_file_active = true;
         self.initialized = true;
@@ -501,6 +797,97 @@ mod tests {
             &overrides("base", &[("a", "c")])
         )
         .is_err());
+    }
+
+    #[test]
+    fn included_layer_is_patched_without_modifying_source_files() {
+        let dir = std::env::temp_dir().join(format!("kanman-include-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("config.kbd");
+        let included_path = dir.join("layers.kbd");
+        let original_root = "(defcfg process-unmapped-keys yes)\n(defsrc a b h)\n(deflayer base a b h)\n(include layers.kbd)\n";
+        let original_include = "(deflayermap (vim) h left)\n";
+        std::fs::write(&source_path, original_root).unwrap();
+        std::fs::write(&included_path, original_include).unwrap();
+        let rendered = render_project(
+            &source_path,
+            &overrides("vim", &[("h", "(unmod lsft left)")]),
+            ".kanman-validation",
+        )
+        .unwrap();
+        assert!(rendered
+            .root
+            .contains("(include \".kanman-validation/include-0.kbd\")"));
+        assert!(rendered.includes[0].1.contains("h (unmod lsft left)"));
+        assert_eq!(
+            std::fs::read_to_string(&source_path).unwrap(),
+            original_root
+        );
+        assert_eq!(
+            std::fs::read_to_string(&included_path).unwrap(),
+            original_include
+        );
+        let generated_path = dir.join("kanman.generated.kbd");
+        let sidecar = write_project(&generated_path, &rendered).unwrap();
+        let checked = std::process::Command::new("kanata")
+            .args(["--check", "--cfg"])
+            .arg(&generated_path)
+            .output();
+        if let Ok(checked) = checked {
+            assert!(
+                checked.status.success(),
+                "kanata --check rejected generated include config: {}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+        if let Some(sidecar) = sidecar {
+            cleanup_sidecar(&sidecar).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_includes_are_rejected_clearly() {
+        let dir = std::env::temp_dir().join(format!("kanman-nested-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("config.kbd");
+        std::fs::write(&source_path, "(include layers.kbd)\n").unwrap();
+        std::fs::write(dir.join("layers.kbd"), "(include more.kbd)\n").unwrap();
+        let error = render_project(&source_path, &Overrides::new(), ".kanman-validation")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nested includes are not supported"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn included_file_edits_trigger_a_reload() {
+        let dir = std::env::temp_dir().join(format!("kanman-include-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("config.kbd");
+        let included_path = dir.join("layers.kbd");
+        std::fs::write(&source_path, "(include layers.kbd)\n").unwrap();
+        std::fs::write(&included_path, "(deflayermap (vim) h left)\n").unwrap();
+        let mut manager = GeneratedConfig::open(&source_path).unwrap();
+        let changed = overrides("vim", &[("h", "right")]);
+        manager
+            .apply(&source_path, &changed, true, |_, _| Ok(()))
+            .unwrap();
+        assert!(!manager
+            .apply(&source_path, &changed, false, |_, _| {
+                panic!("unchanged included config must not reload")
+            })
+            .unwrap());
+        std::fs::write(&included_path, "(deflayermap (vim) h home)\n").unwrap();
+        let mut reloaded = false;
+        assert!(manager
+            .apply(&source_path, &changed, false, |file_reload, _| {
+                reloaded = !file_reload;
+                Ok(())
+            })
+            .unwrap());
+        assert!(reloaded);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

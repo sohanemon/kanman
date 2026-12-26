@@ -86,9 +86,9 @@ class = "terminal"
 "[" = "home"
 ```
 
-Only `deflayermap` blocks in the main `.kbd` file are supported; the targeted layers must be defined there, not only in included files. Missing keys are added. Kanata aliases and other raw actions can be used as values.
+Only `deflayermap` blocks are supported. They can be in the main `.kbd` file or in a file included directly by it; nested includes are not supported. Kanman copies direct include files into a managed generated sidecar directory and rewrites the generated root file's include paths, so relative include structure is preserved without editing your originals. Missing keys are added. Kanata aliases and other raw actions can be used as values.
 
-The generated file is a complete patched copy, not an overlay snippet. Adding an `include` line and putting only changed keys in that file would define the same `deflayermap` twice; Kanata rejects that with a duplicate-layer error. Including the full generated copy would also copy the `include` line into that file, making it include itself.
+The generated config is the patched root file plus those generated include copies—not a key-action overlay snippet. Adding a separate include with only changed keys would define the same `deflayermap` twice; Kanata rejects that with a duplicate-layer error.
 
 Generate the file before starting Kanata. Kanata loads only the first `--cfg` path at startup; later paths are not merged. Put the generated copy first so it is active immediately:
 
@@ -98,7 +98,7 @@ kanata --cfg ~/.config/kanata/kanman.generated.kbd --cfg ~/.config/kanata/config
 kanman
 ```
 
-On startup kanman uses `ReloadFile` to activate the generated file. Later override or source `.kbd` changes are applied with a waited reload, and kanman restores the active rule's layer and held `on_enter` fake key. Reloads occur only when the effective key overrides or source `.kbd` contents change. Invalid patches or failed reloads are logged; the previous generated file is restored. Included-file layer maps and non-`deflayermap` formats are not supported.
+On startup kanman uses `ReloadFile` to activate the generated file. Later override, main `.kbd`, or direct-include changes are applied with a waited reload, and kanman restores the active rule's layer and held `on_enter` fake key. Reloads occur only when the effective key overrides or source `.kbd` contents change. Invalid patches or failed reloads are logged; the previous generated config is restored. Nested includes and non-`deflayermap` formats are not supported.
 
 ## Kanata setup
 
