@@ -74,35 +74,37 @@ Start Kanata with its TCP server enabled on the port kanman will use. The defaul
 ## Usage
 
 ```text
-kanman [OPTIONS] [COMMAND]
+Usage: kanman [OPTIONS] [COMMAND]
+
+Commands:
+  init                      Create a starter config without overwriting an existing config
+  layers                    List Kanata layers as JSON
+  layer [NAME]              Show the current layer, or switch to NAME
+  info                      Show details for the current layer
+  key <NAME> [ACTION]       Trigger a Kanata fake key [default: tap]
+  window [--delay <SECONDS>] Show the focused window, optionally after a delay
+  help                      Print help
+
+Options:
+  -p, --port <PORT>         Kanata port or IP:PORT [default: 10000]
+  -c, --config <PATH>       Config file [default: first existing supported XDG path]
+  -v, --verbose...          More logs (-v info, -vv debug)
+  -q, --quiet               Log errors only
+  -V, --version             Print version
+  -h, --help                Print help
 ```
 
-With no one-shot option or subcommand, kanman starts watching focus changes and applies matching rules. `kanman init` creates a starter config file.
-
-| Option | Description |
-| --- | --- |
-| `init` | Create a starter config without overwriting an existing file. |
-| `-p, --port <PORT>` | Kanata port, or `IP:PORT` (default: `10000`, on localhost). |
-| `-c, --config <PATH>` | Config file path. |
-| `-l, --layers` | Print Kanata layer names as JSON. |
-| `--change-layer <LAYER>` | Switch to a layer and exit. |
-| `--current-layer-name` | Print the current layer name. |
-| `--current-layer-info` | Print detailed current-layer information. |
-| `--fake-key <KEY_NAME> <ACTION>` | Trigger a fake key action. |
-| `-w, --current-window-info [SECONDS]` | Print focused-window class and title, optionally after a delay. |
-| `--log-level <LEVEL>` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` (default: `WARNING`). |
-| `-q, --quiet` | Log errors only. |
-| `-d, --debug` | Enable debug logging. |
-| `-v, --version` | Print version. |
-| `-h, --help` | Print help. |
-
-Examples:
+With no command, kanman watches focus changes and applies the matching rule. Global options can be given before or after a subcommand.
 
 ```sh
-kanman --layers
-kanman --current-layer-name
-kanman --current-window-info
-kanman --port 10001 --config ~/.config/kanata/kanman.toml
+kanman                  # start the daemon
+kanman -p 5829 layer    # show current layer
+kanman layer nav        # switch layer
+kanman key caps         # tap a virtual key
+kanman window --delay 3 # show the focused window after three seconds
+kanman info             # show current layer details
+kanman layers           # list layers as JSON
+kanman init             # create the starter config
 ```
 
 ## Behavior notes

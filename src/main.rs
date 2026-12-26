@@ -3,7 +3,7 @@ mod kanata;
 mod wm;
 
 use anyhow::{bail, Context, Result};
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand};
 use kanata::Kanata;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::ffi::OsStr;
@@ -18,53 +18,43 @@ use std::time::Duration;
 enum AppCommand {
     /// Create a starter config file without overwriting an existing config.
     Init,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-#[value(rename_all = "UPPER")]
-enum Level {
-    Debug,
+    /// List Kanata layers as JSON.
+    Layers,
+    /// Show the current layer, or switch to NAME.
+    Layer { name: Option<String> },
+    /// Show details for the current layer.
     Info,
-    Warning,
-    Error,
+    /// Trigger a Kanata fake key.
+    Key {
+        name: String,
+        #[arg(default_value = "tap")]
+        action: String,
+    },
+    /// Show the focused window, optionally after a delay.
+    Window {
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u64>,
+    },
 }
 
 /// App-aware kanata layer switcher
 #[derive(Parser)]
-#[command(version, disable_version_flag = true)]
+#[command(version)]
 struct Args {
     #[command(subcommand)]
     command: Option<AppCommand>,
-    #[arg(long, value_enum, ignore_case = true, default_value = "WARNING")]
-    log_level: Level,
-    /// Log errors only
-    #[arg(short, long)]
-    quiet: bool,
-    /// Log everything
-    #[arg(short, long)]
-    debug: bool,
-    #[arg(long)]
-    current_layer_name: bool,
-    #[arg(long)]
-    current_layer_info: bool,
-    #[arg(long, num_args = 2, value_names = ["KEY_NAME", "ACTION"])]
-    fake_key: Option<Vec<String>>,
-    #[arg(long, value_name = "LAYER")]
-    change_layer: Option<String>,
-    /// Print kanata layers as JSON
-    #[arg(short, long)]
-    layers: bool,
-    /// Kanata port or IP:PORT
-    #[arg(short, long, default_value = "10000", value_parser = address)]
+    /// Kanata port or IP:PORT.
+    #[arg(short, long, default_value = "10000", value_parser = address, global = true)]
     port: SocketAddr,
-    /// Config file (default: first existing supported XDG path)
+    /// Config file (default: first existing supported XDG path).
     #[arg(short, long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
-    /// Print the focused window, optionally after SECONDS
-    #[arg(short = 'w', long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "0")]
-    current_window_info: Option<u64>,
-    #[arg(short = 'v', long, action = ArgAction::Version)]
-    version: Option<bool>,
+    /// More logs (-v info, -vv debug).
+    #[arg(short, long, action = ArgAction::Count, global = true)]
+    verbose: u8,
+    /// Log errors only.
+    #[arg(short, long, global = true)]
+    quiet: bool,
 }
 
 fn address(s: &str) -> Result<SocketAddr, String> {
@@ -235,124 +225,129 @@ fn watch_config(path: &Path, tx: mpsc::Sender<AppEvent>) -> Result<RecommendedWa
 
 fn run() -> Result<()> {
     let args = Args::parse();
-    let level = match (args.quiet, args.debug, args.log_level) {
-        (true, ..) | (_, false, Level::Error) => log::LevelFilter::Error,
-        (_, true, _) | (.., Level::Debug) => log::LevelFilter::Debug,
-        (.., Level::Info) => log::LevelFilter::Info,
-        (.., Level::Warning) => log::LevelFilter::Warn,
+    let level = if args.quiet {
+        log::LevelFilter::Error
+    } else {
+        match args.verbose {
+            0 => log::LevelFilter::Warn,
+            1 => log::LevelFilter::Info,
+            _ => log::LevelFilter::Debug,
+        }
     };
     env_logger::Builder::new().filter_level(level).init();
 
-    if let Some(AppCommand::Init) = args.command {
-        return init_config(&args.config.unwrap_or_else(default_config));
-    }
-
     let mut kanata = Kanata::new(args.port);
-
-    if args.layers {
-        println!("{}", serde_json::to_string(&kanata.layer_names()?)?);
-    } else if let Some(layer) = &args.change_layer {
-        kanata.change_layer(layer)?;
-    } else if let Some(k) = &args.fake_key {
-        kanata.fake_key(&k[0], config::action(&k[1])?)?;
-    } else if args.current_layer_name {
-        println!("{}", kanata.current_layer_name()?);
-    } else if args.current_layer_info {
-        println!("{}", kanata.current_layer_info()?);
-    } else if let Some(secs) = args.current_window_info {
-        std::thread::sleep(Duration::from_secs(secs));
-        println!("{:?}", wm::Wm::detect()?.active_window()?);
-    } else {
-        let wm = wm::Wm::detect()?;
-        let path = args.config.unwrap_or_else(default_config);
-        let layers = kanata.layer_names()?;
-        let mut loaded = config::ConfigFile::load(&path, &layers)?;
-        println!("kanman: watching window focus (press Ctrl+C to stop)");
-        let (tx, rx) = mpsc::channel::<AppEvent>();
-        let listener_tx = tx.clone();
-        let listener = std::thread::spawn(move || {
-            let result = wm.listen(&mut |win| {
-                listener_tx
-                    .send(AppEvent::Window(win))
-                    .map_err(|_| anyhow::anyhow!("window event loop stopped"))?;
-                Ok(())
+    match args.command {
+        Some(AppCommand::Init) => init_config(&args.config.unwrap_or_else(default_config))?,
+        Some(AppCommand::Layers) => {
+            println!("{}", serde_json::to_string(&kanata.layer_names()?)?);
+        }
+        Some(AppCommand::Layer { name: Some(layer) }) => kanata.change_layer(&layer)?,
+        Some(AppCommand::Layer { name: None }) => println!("{}", kanata.current_layer_name()?),
+        Some(AppCommand::Info) => println!("{}", kanata.current_layer_info()?),
+        Some(AppCommand::Key { name, action }) => {
+            kanata.fake_key(&name, config::action(&action)?)?;
+        }
+        Some(AppCommand::Window { delay }) => {
+            std::thread::sleep(Duration::from_secs(delay.unwrap_or_default()));
+            println!("{:?}", wm::Wm::detect()?.active_window()?);
+        }
+        None => {
+            let wm = wm::Wm::detect()?;
+            let path = args.config.unwrap_or_else(default_config);
+            let layers = kanata.layer_names()?;
+            let mut loaded = config::ConfigFile::load(&path, &layers)?;
+            println!("kanman: watching window focus (press Ctrl+C to stop)");
+            let (tx, rx) = mpsc::channel::<AppEvent>();
+            let listener_tx = tx.clone();
+            let listener = std::thread::spawn(move || {
+                let result = wm.listen(&mut |win| {
+                    listener_tx
+                        .send(AppEvent::Window(win))
+                        .map_err(|_| anyhow::anyhow!("window event loop stopped"))?;
+                    Ok(())
+                });
+                // NOTE: Signal the main loop because the config watcher keeps the channel open.
+                let _ = listener_tx.send(AppEvent::ListenerStopped);
+                result
             });
-            // NOTE: Signal the main loop because the config watcher keeps the channel open.
-            let _ = listener_tx.send(AppEvent::ListenerStopped);
-            result
-        });
-        let _watcher = watch_config(&path, tx)?;
-        let mut last_window: Option<wm::Window> = None;
-        let mut last_rule = None;
-        let mut last_reload_error: Option<String> = None;
-        let mut pending = None;
-        loop {
-            let event = match pending.take() {
-                Some(event) => event,
-                None => match rx.recv() {
-                    Ok(event) => event,
-                    Err(_) => bail!("event channel closed"),
-                },
-            };
-            match event {
-                AppEvent::ConfigChanged => {
-                    // NOTE: Coalesce save bursts so partially written files are not parsed.
-                    loop {
-                        match rx.recv_timeout(Duration::from_millis(50)) {
-                            Ok(AppEvent::ConfigChanged) => {}
-                            Ok(event) => {
-                                pending = Some(event);
-                                break;
-                            }
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => bail!("event channel closed"),
-                        }
-                    }
-                    match loaded.refresh(&path) {
-                        Ok(true) => {
-                            last_reload_error = None;
-                            log::info!("config reloaded: {}", path.display());
-                            if let Some(win) = last_window.take() {
-                                last_rule = None;
-                                focus_window(
-                                    win,
-                                    loaded.config(),
-                                    &mut kanata,
-                                    &mut last_window,
-                                    &mut last_rule,
-                                );
+            let _watcher = watch_config(&path, tx)?;
+            let mut last_window: Option<wm::Window> = None;
+            let mut last_rule = None;
+            let mut last_reload_error: Option<String> = None;
+            let mut pending = None;
+            loop {
+                let event = match pending.take() {
+                    Some(event) => event,
+                    None => match rx.recv() {
+                        Ok(event) => event,
+                        Err(_) => bail!("event channel closed"),
+                    },
+                };
+                match event {
+                    AppEvent::ConfigChanged => {
+                        // NOTE: Coalesce save bursts so partially written files are not parsed.
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(50)) {
+                                Ok(AppEvent::ConfigChanged) => {}
+                                Ok(event) => {
+                                    pending = Some(event);
+                                    break;
+                                }
+                                Err(RecvTimeoutError::Timeout) => break,
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    bail!("event channel closed")
+                                }
                             }
                         }
-                        Ok(false) => last_reload_error = None,
-                        Err(e) => {
-                            let msg =
-                                format!("config reload failed, keeping previous config: {e:#}");
-                            if last_reload_error.as_deref() != Some(&msg) {
-                                log::error!("{msg}");
-                                last_reload_error = Some(msg);
+                        match loaded.refresh(&path) {
+                            Ok(true) => {
+                                last_reload_error = None;
+                                log::info!("config reloaded: {}", path.display());
+                                if let Some(win) = last_window.take() {
+                                    last_rule = None;
+                                    focus_window(
+                                        win,
+                                        loaded.config(),
+                                        &mut kanata,
+                                        &mut last_window,
+                                        &mut last_rule,
+                                    );
+                                }
+                            }
+                            Ok(false) => last_reload_error = None,
+                            Err(e) => {
+                                let msg =
+                                    format!("config reload failed, keeping previous config: {e:#}");
+                                if last_reload_error.as_deref() != Some(&msg) {
+                                    log::error!("{msg}");
+                                    last_reload_error = Some(msg);
+                                }
                             }
                         }
                     }
-                }
-                AppEvent::Window(win) => {
-                    if last_window.as_ref() == Some(&win) {
-                        continue;
+                    AppEvent::Window(win) => {
+                        if last_window.as_ref() == Some(&win) {
+                            continue;
+                        }
+                        focus_window(
+                            win,
+                            loaded.config(),
+                            &mut kanata,
+                            &mut last_window,
+                            &mut last_rule,
+                        );
                     }
-                    focus_window(
-                        win,
-                        loaded.config(),
-                        &mut kanata,
-                        &mut last_window,
-                        &mut last_rule,
-                    );
-                }
-                AppEvent::ConfigWatchError(error) => log::error!("config watcher error: {error}"),
-                AppEvent::ListenerStopped => {
-                    return match listener.join() {
-                        Ok(Ok(())) => bail!("window listener stopped"),
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => bail!("window listener panicked"),
-                    };
+                    AppEvent::ConfigWatchError(error) => {
+                        log::error!("config watcher error: {error}")
+                    }
+                    AppEvent::ListenerStopped => {
+                        return match listener.join() {
+                            Ok(Ok(())) => bail!("window listener stopped"),
+                            Ok(Err(e)) => Err(e),
+                            Err(_) => bail!("window listener panicked"),
+                        };
+                    }
                 }
             }
         }
@@ -412,5 +407,24 @@ mod tests {
             AppEvent::ConfigChanged
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_subcommands_accept_global_options() {
+        let args = Args::try_parse_from(["kanman", "-p", "5829", "layer"]).unwrap();
+        assert_eq!(args.port.port(), 5829);
+        assert!(matches!(
+            args.command,
+            Some(AppCommand::Layer { name: None })
+        ));
+
+        let args = Args::try_parse_from(["kanman", "layer", "--port", "5829"]).unwrap();
+        assert_eq!(args.port.port(), 5829);
+
+        let args = Args::try_parse_from(["kanman", "key", "caps"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Some(AppCommand::Key { name, action }) if name == "caps" && action == "tap"
+        ));
     }
 }
