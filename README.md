@@ -10,13 +10,21 @@ Supports Hyprland, Sway, Niri, and X11. Kanata must be running with its TCP serv
 - [Kanata](https://github.com/jtroo/kanata) with TCP server enabled (default port: `10000`)
 - Rust toolchain to build from source
 
-## Build
+## Build and install
+
+Build the release binary:
 
 ```sh
-cargo build --release
+mise run build
 ```
 
-The binary is at `target/release/kanman`. Install or symlink it somewhere on your `PATH` if desired.
+To build and install it to `~/.local/bin/kanman`:
+
+```sh
+mise run install
+```
+
+The binary is also available at `target/release/kanman` after building.
 
 ## Configuration
 
