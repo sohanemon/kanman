@@ -1,13 +1,9 @@
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const PASTE_COMPLETE: usize = 150;
 const HEADER: &str = ";; IMPORTANT: Do not edit this generated file.\n;; INFO: Generate from the configured composer source.\n;; INFO: Regenerate with kanman generate.\n;; INFO: Use wl-copy and ctrl+v for non-ASCII output because Kanata unicode actions fail on Wayland.\n;; INFO: Delete the leader's ':' before each sequence because sequence mode does not capture it.\n;; INFO: Keep bspc in each action because Kanata templates cannot splice action lists.\n\n(deftemplate _seq (name keys action)\n  (defvirtualkeys $name $action)\n  (defseq $name ($keys d scln))\n  (defseq $name ($keys S-scln))\n)\n\n";
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
 pub struct Update {
     output_path: PathBuf,
     previous: Option<Vec<u8>>,
@@ -16,7 +12,7 @@ pub struct Update {
 impl Update {
     pub fn rollback(self) -> Result<()> {
         match self.previous {
-            Some(contents) => write_atomic(&self.output_path, &contents),
+            Some(contents) => crate::kbd::write_atomic(&self.output_path, &contents),
             None => match std::fs::remove_file(&self.output_path) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -31,12 +27,8 @@ impl Update {
     }
 }
 
-pub fn output_path(kanata_config: &Path) -> Result<PathBuf> {
-    let parent = kanata_config
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok(parent.join(".kanman/composer.gen.kbd"))
+pub fn output_path(kanata_config: &Path) -> PathBuf {
+    crate::kbd::generated_file(kanata_config, "composer.gen.kbd")
 }
 
 pub fn generate(input: &Path, output: &Path) -> Result<Option<Update>> {
@@ -50,7 +42,7 @@ pub fn generate(input: &Path, output: &Path) -> Result<Option<Update>> {
                 .with_context(|| format!("cannot read generated composer {}", output.display()));
         }
     };
-    write_atomic(output, contents.as_bytes())?;
+    crate::kbd::write_atomic(output, contents.as_bytes())?;
     Ok(Some(Update {
         output_path: output.to_owned(),
         previous,
@@ -280,43 +272,6 @@ fn paste_cmd(text: &str) -> String {
     format!("(cmd oneman-paste {args})")
 }
 
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).with_context(|| {
-        format!(
-            "cannot create composer output directory {}",
-            parent.display()
-        )
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("composer output filename is not valid UTF-8")?;
-    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temporary = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
-    let result = (|| -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .with_context(|| format!("cannot create composer temp file {}", temporary.display()))?;
-        file.write_all(contents)
-            .with_context(|| format!("cannot write composer temp file {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("cannot sync composer temp file {}", temporary.display()))?;
-        std::fs::rename(&temporary, path)
-            .with_context(|| format!("cannot replace generated composer {}", path.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,7 +280,7 @@ mod tests {
     fn generated_output_is_in_the_shared_kanman_directory() {
         let config = Path::new("/tmp/kanman-config/config.kbd");
         assert_eq!(
-            output_path(config).unwrap(),
+            output_path(config),
             PathBuf::from("/tmp/kanman-config/.kanman/composer.gen.kbd")
         );
     }

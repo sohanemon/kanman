@@ -1,3 +1,16 @@
+[tasks.format]
+alias = "fmt"
+description = "Format Rust sources"
+run = "cargo fmt"
+
+[tasks.lint]
+description = "Lint Rust sources with Clippy"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run the kanman test suite"
+run = "cargo test"
+
 [tasks.build]
 description = "Build the kanman release binary"
 run = "cargo build --release"

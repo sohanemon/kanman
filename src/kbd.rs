@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -247,11 +248,7 @@ fn include_path(source: &str, form: &Expr, root_path: &Path) -> Result<Option<Pa
     Ok(Some(if path.is_absolute() {
         path.to_owned()
     } else {
-        root_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join(path)
+        crate::config::parent_or_current(root_path).join(path)
     }))
 }
 
@@ -382,10 +379,7 @@ pub fn render_project_with_composer(
     let mut include_files: Vec<(usize, PathBuf, String)> = Vec::new();
     let mut replacements = BTreeMap::new();
     let mut seen_paths = std::collections::BTreeSet::new();
-    let config_dir = source_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let config_dir = crate::config::parent_or_current(source_path);
     let legacy_composer_index = config_dir.join("composer/index.kbd");
     let legacy_composer_output = config_dir.join("composer/generated.kbd");
     let mut has_composer_include = false;
@@ -524,25 +518,27 @@ fn render(source: &str, overrides: &Overrides) -> Result<String> {
 }
 
 fn generated_dir(source: &Path) -> PathBuf {
-    source
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join(".kanman")
+    crate::config::parent_or_current(source).join(".kanman")
+}
+
+pub fn generated_file(source: &Path, name: &str) -> PathBuf {
+    generated_dir(source).join(name)
 }
 
 pub fn generated_path(source: &Path) -> PathBuf {
-    generated_dir(source).join("kanman.gen.kbd")
+    generated_file(source, "kanman.gen.kbd")
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+const GENERATED_INCLUDE_PREFIX: &str = ".kanman-generated-includes-";
 const GENERATED_INCLUDE_MARKER: &str = ".kanman-generated";
 const GENERATED_INCLUDE_MARKER_CONTENT: &str = "kanman generated includes v1\n";
 
 pub fn next_include_dir_name() -> String {
     let sequence = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     format!(
-        ".kanman-generated-includes-{}-{sequence}",
+        "{GENERATED_INCLUDE_PREFIX}{}-{sequence}",
         std::process::id()
     )
 }
@@ -605,16 +601,13 @@ pub fn write_project(path: &Path, rendered: &RenderedConfig) -> Result<Option<Pa
 
 pub fn sidecar_dir(path: &Path, contents: &str) -> Option<PathBuf> {
     let forms = parse_all(contents).ok()?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = crate::config::parent_or_current(path);
     forms.iter().find_map(|form| {
         let include = include_path(contents, form, path).ok().flatten()?;
         let dir = include.parent()?;
         let name = dir.file_name()?.to_str()?;
         (dir.parent() == Some(parent)
-            && name.starts_with(".kanman-generated-includes-")
+            && name.starts_with(GENERATED_INCLUDE_PREFIX)
             && is_generated_include_dir(dir))
         .then(|| dir.to_owned())
     })
@@ -626,10 +619,7 @@ fn is_generated_include_dir(path: &Path) -> bool {
 }
 
 pub fn cleanup_stale_sidecars(generated_path: &Path, keep: Option<&Path>) -> Result<()> {
-    let parent = generated_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = crate::config::parent_or_current(generated_path);
     let entries = match std::fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -653,7 +643,7 @@ pub fn cleanup_stale_sidecars(generated_path: &Path, keep: Option<&Path>) -> Res
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !name.starts_with(".kanman-generated-includes-")
+        if !name.starts_with(GENERATED_INCLUDE_PREFIX)
             || keep == Some(path.as_path())
             || !is_generated_include_dir(&path)
         {
@@ -828,33 +818,41 @@ impl GeneratedConfig {
     }
 }
 
-pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    let parent = crate::config::parent_or_current(path);
     std::fs::create_dir_all(parent).with_context(|| {
         format!(
-            "cannot create generated config directory {}",
+            "cannot create generated file directory {}",
             parent.display()
         )
     })?;
     let file_name = path
         .file_name()
-        .context("generated Kanata path has no file name")?;
+        .context("generated file path has no file name")?;
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let temp = parent.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{sequence}.tmp",
         file_name.to_string_lossy(),
         std::process::id()
     ));
-    std::fs::write(&temp, contents)
-        .with_context(|| format!("cannot write temporary generated config {}", temp.display()))?;
-    if let Err(error) = std::fs::rename(&temp, path) {
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .with_context(|| format!("cannot create generated temp file {}", temp.display()))?;
+        file.write_all(contents.as_ref())
+            .with_context(|| format!("cannot write generated temp file {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("cannot sync generated temp file {}", temp.display()))?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("cannot replace generated file {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&temp);
-        return Err(error)
-            .with_context(|| format!("cannot replace generated config {}", path.display()));
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ pub fn restart(
     let generated = generated.filter(|path| path.is_file());
     let active_config = generated.unwrap_or(config);
     println!("kanman: validating {}", active_config.display());
-    validate(active_config)?;
+    check(active_config)?;
     println!("kanman: replacing any running Kanata process");
     stop_existing()?;
     println!("kanman: starting Kanata with {}", active_config.display());
@@ -48,16 +48,16 @@ pub fn restart(
     Ok((running, client))
 }
 
-fn validate(config: &Path) -> Result<()> {
+pub fn check(config: &Path) -> Result<()> {
     let status = Command::new("kanata")
         .arg("--check")
         .arg("--cfg")
         .arg(config)
         .status()
-        .context("cannot run `kanata --check` before starting Kanata")?;
+        .context("cannot run `kanata --check`")?;
     if !status.success() {
         bail!(
-            "Kanata config check failed for {} with {status}",
+            "kanata --check failed for {} with {status}",
             config.display()
         );
     }
