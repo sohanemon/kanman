@@ -12,7 +12,7 @@
    - `.kanman/kanman.gen.kbd`
    - patched include copies under `.kanman/.kanman-generated-includes-*` only when an override targets a directly included file
 3. Validates the selected Kanata config with `kanata --check`.
-4. Stops any running `kanata` process with `pkill -x kanata` and waits for it to exit.
+4. Replaces any running `kanman` process, then stops any running `kanata` process with SIGTERM (using SIGKILL if needed) and waits for it to exit.
 5. Starts Kanata with `--cfg <config> -p <address>`.
 6. Waits until Kanata's TCP server responds, then watches focus changes.
 
@@ -43,7 +43,7 @@ All generated files live in `.kanman/` beside `kanata_config`:
 ## Two entry points
 
 ```sh
-kanman            # generate if needed, validate, replace running Kanata, start, and watch
+kanman            # generate if needed, validate, replace running Kanman and Kanata, start, and watch
 kanman generate   # generate files only; does not start or stop Kanata
 ```
 

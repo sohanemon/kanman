@@ -33,7 +33,7 @@ pub fn restart(
     let active_config = generated.unwrap_or(config);
     println!("kanman: validating {}", active_config.display());
     check(active_config)?;
-    println!("kanman: replacing any running Kanata process");
+    println!("kanman: replacing any running Kanman process");
     stop_existing()?;
     println!("kanman: starting Kanata with {}", active_config.display());
 
@@ -65,31 +65,106 @@ pub fn check(config: &Path) -> Result<()> {
 }
 
 fn stop_existing() -> Result<()> {
-    let status = Command::new("pkill")
-        .args(["-x", "kanata"])
-        .status()
-        .context("cannot run `pkill` to stop an existing Kanata process")?;
-    if !status.success() && status.code() != Some(1) {
-        bail!("could not stop existing Kanata process: {status}");
-    }
+    // NOTE: Stop old Kanman first so it cannot interfere or leave a zombie Kanata behind.
+    stop_processes("kanman", Some(std::process::id()))?;
+    println!("kanman: replacing any running Kanata process");
+    stop_processes("kanata", None)?;
+    Ok(())
+}
 
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    loop {
-        let status = Command::new("pkill")
-            .args(["-0", "-x", "kanata"])
-            .status()
-            .context("cannot check whether the existing Kanata process stopped")?;
-        if status.code() == Some(1) {
-            return Ok(());
+fn stop_processes(name: &str, excluded_pid: Option<u32>) -> Result<()> {
+    let mut pids = process_ids(name)?;
+    if let Some(excluded_pid) = excluded_pid {
+        pids.retain(|pid| *pid != excluded_pid);
+    }
+    pids.retain(|pid| process_running(*pid));
+    if pids.is_empty() {
+        return Ok(());
+    }
+    for pid in &pids {
+        send_signal(*pid, "-TERM")?;
+    }
+    if wait_until_stopped(&pids, STOP_TIMEOUT) {
+        return Ok(());
+    }
+    for pid in &pids {
+        if process_running(*pid) {
+            send_signal(*pid, "-KILL")?;
         }
-        if !status.success() {
-            bail!("could not verify that the existing Kanata process stopped: {status}");
+    }
+    if wait_until_stopped(&pids, STOP_TIMEOUT) {
+        return Ok(());
+    }
+    bail!(
+        "{name} process did not stop after SIGTERM and SIGKILL: {:?}",
+        pids.into_iter()
+            .filter(|pid| process_running(*pid))
+            .collect::<Vec<_>>()
+    );
+}
+
+fn process_ids(name: &str) -> Result<Vec<u32>> {
+    let output = Command::new("pgrep")
+        .args(["-x", name])
+        .output()
+        .with_context(|| format!("cannot run `pgrep` to find {name} processes"))?;
+    if output.status.code() == Some(1) {
+        return Ok(Vec::new());
+    }
+    if !output.status.success() {
+        bail!(
+            "could not list {name} processes: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    parse_pids(&output.stdout)
+}
+
+fn parse_pids(output: &[u8]) -> Result<Vec<u32>> {
+    let mut pids = Vec::new();
+    for line in String::from_utf8_lossy(output).lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        pids.push(
+            line.parse::<u32>()
+                .with_context(|| format!("invalid process id '{line}' from `pgrep`"))?,
+        );
+    }
+    Ok(pids)
+}
+
+fn process_running(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return true;
+    };
+    // NOTE: Zombies still make `kill -0` succeed but are already stopped.
+    !matches!(fields.split_whitespace().next(), Some("Z" | "X" | "x"))
+}
+
+fn send_signal(pid: u32, signal: &str) -> Result<()> {
+    let status = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .with_context(|| format!("cannot run `kill {signal}` for process {pid}"))?;
+    if !status.success() && process_running(pid) {
+        bail!("could not send {signal} to process {pid}: {status}");
+    }
+    Ok(())
+}
+
+fn wait_until_stopped(pids: &[u32], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pids.iter().all(|pid| !process_running(*pid)) {
+            return true;
         }
         if Instant::now() >= deadline {
-            bail!(
-                "existing Kanata process did not stop within {} seconds",
-                STOP_TIMEOUT.as_secs()
-            );
+            return false;
         }
         thread::sleep(POLL_INTERVAL);
     }
@@ -127,7 +202,7 @@ fn start_args(config: &Path, generated: Option<&Path>, port: SocketAddr) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::start_args;
+    use super::{parse_pids, process_running, start_args};
     use std::net::SocketAddr;
     use std::path::Path;
 
@@ -170,5 +245,18 @@ mod tests {
             args,
             ["--cfg", "/config/config.kbd", "-p", "127.0.0.1:10000"]
         );
+    }
+
+    #[test]
+    fn parses_pgrep_output() {
+        assert_eq!(parse_pids(b"123\n456\n").unwrap(), [123, 456]);
+        assert!(parse_pids(b"").unwrap().is_empty());
+        assert!(parse_pids(b"not-a-pid\n").is_err());
+    }
+
+    #[test]
+    fn detects_current_process_as_running() {
+        assert!(process_running(std::process::id()));
+        assert!(!process_running(u32::MAX));
     }
 }

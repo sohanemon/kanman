@@ -11,7 +11,7 @@ $EDITOR ~/.config/kanata/kanman.toml
 kanman
 ```
 
-Running `kanman` is the only command needed: it generates configured files, validates them, replaces any running Kanata process, starts Kanata, and watches window focus. Use `kanman generate` when you only want to generate files.
+Running `kanman` is the only command needed: it generates configured files, validates them, replaces any running Kanman and Kanata processes, starts Kanata, and watches window focus. Use `kanman generate` when you only want to generate files.
 
 ## Documentation
 
@@ -29,7 +29,7 @@ Running `kanman` is the only command needed: it generates configured files, vali
 
 - Linux with Hyprland, Sway, Niri, or X11
 - [Kanata](https://github.com/jtroo/kanata) on `PATH`, with its TCP server enabled by Kanata's `-p` option
-- `pkill` from `procps` to replace a running Kanata process
+- `pgrep` from `procps` and `kill` to replace running Kanman and Kanata processes
 - `oneman-paste` on `PATH` for composer expansions
 - Rust toolchain and mise to build from source
 
