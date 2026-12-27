@@ -29,12 +29,13 @@ Both inline dotted keys (`keys.vim_layer = { ... }`) and nested tables (`[rules.
 - Non-`deflayermap` key overrides are not supported.
 - A layer must have exactly one `deflayermap` block across the main file and direct includes.
 
-Kanman writes patched copies rather than editing source files. The generated root file contains the patched main file and rewritten include paths pointing at copied direct includes:
+Kanman writes a patched copy only for a directly included file that contains an overridden layer. Other direct includes are referenced by absolute path to their original files. Source files are never edited. The generated root file contains the patched main file and rewritten include paths:
 
 ```text
 ~/.config/kanata/
 ├── config.kbd                         # untouched source
-├── layers.kbd                         # untouched direct include
+├── layers.kbd                         # untouched direct include, patched only when targeted
+├── options.kbd                        # untouched direct include, referenced directly
 └── .kanman/
     ├── kanman.gen.kbd                 # generated root
     ├── composer.gen.kbd
@@ -42,6 +43,8 @@ Kanman writes patched copies rather than editing source files. The generated roo
         ├── .kanman-generated
         └── include-0.kbd              # patched copy of layers.kbd
 ```
+
+If the active rule overrides layers in the main config only, no `.kanman-generated-includes-*` directory is created and all direct includes point to their original files.
 
 Kanman does not create a separate include with only the changed keys. That would define the same `deflayermap` twice, which Kanata rejects as a duplicate layer.
 
@@ -52,6 +55,7 @@ Kanman does not create a separate include with only the changed keys. That would
 - At runtime, edits to `kanman.toml`, the main `.kbd` file, or a directly included `.kbd` file trigger regeneration.
 - The new generated root and include copies are written, then Kanata is asked to reload.
 - If generation fails or Kanata rejects the reload, Kanman logs the error and restores the previous generated file and include directory.
+- After a successful reload, Kanman cleans up old generated include directories.
 - After a successful reload, Kanman reapplies the active rule's layer and any held `on_enter` fake key.
 
 Example workflow:

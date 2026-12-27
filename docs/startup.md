@@ -10,7 +10,7 @@
 2. Generates configured files when key overrides or a composer source exist:
    - `.kanman/composer.gen.kbd`
    - `.kanman/kanman.gen.kbd`
-   - direct-include copies under `.kanman/.kanman-generated-includes-*`
+   - patched include copies under `.kanman/.kanman-generated-includes-*` only when an override targets a directly included file
 3. Validates the selected Kanata config with `kanata --check`.
 4. Stops any running `kanata` process with `pkill -x kanata` and waits for it to exit.
 5. Starts Kanata with `--cfg <config> -p <address>`.
@@ -31,13 +31,13 @@ All generated files live in `.kanman/` beside `kanata_config`:
     ├── composer.gen.kbd
     └── .kanman-generated-includes-<pid>-<n>/
         ├── .kanman-generated
-        ├── include-0.kbd
-        └── include-1.kbd
+        └── include-0.kbd
 ```
 
 - `kanman.gen.kbd` is the generated root config used to start and reload Kanata.
 - `composer.gen.kbd` contains generated composer sequences plus Kanman's private `_seq` template.
-- `.kanman-generated-includes-*` directories hold patched copies of files included directly by the root config.
+- Direct includes without overrides are referenced by absolute path to their original files. A `.kanman-generated-includes-*` directory is created only when an override patches a directly included file, and it contains only those patched copies.
+- Stale `.kanman-generated-includes-*` directories are removed after successful generation.
 - Source `.kbd` files and composer TOML files are never modified.
 
 ## Two entry points

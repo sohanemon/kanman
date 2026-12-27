@@ -107,7 +107,7 @@ kanata_config = "~/.config/kanata/config.kbd"
 # on_leave = { cmd = "notify-send 'Left Firefox'" }
 #
 # NOTE: Key actions can target deflayermap blocks in this file or a direct include.
-# They are copied into generated files; source files are never edited.
+# Patched copies are generated when needed; source files are never edited.
 # [rules.keys.web]
 # h = "(unmod lsft left)"
 "#;
@@ -211,6 +211,9 @@ fn generate_config(path: &Path) -> Result<()> {
                     log::warn!("{error:#}");
                 }
             }
+        }
+        if let Err(error) = kbd::cleanup_stale_sidecars(&generated_path, new_sidecar.as_deref()) {
+            log::warn!("{error:#}");
         }
         println!("generated {}", generated_path.display());
     }

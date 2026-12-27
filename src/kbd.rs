@@ -255,6 +255,14 @@ fn include_path(source: &str, form: &Expr, root_path: &Path) -> Result<Option<Pa
     }))
 }
 
+fn include_form(path: &Path) -> Result<String> {
+    let path = path
+        .to_str()
+        .context("included Kanata config path is not valid UTF-8")?;
+    let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("(include \"{escaped}\")"))
+}
+
 fn map_names(source: &str, label: &str) -> Result<BTreeMap<String, Expr>> {
     let forms = parse_all(source).with_context(|| format!("cannot parse Kanata config {label}"))?;
     let mut maps = BTreeMap::new();
@@ -371,7 +379,7 @@ pub fn render_project_with_composer(
         .with_context(|| format!("cannot read Kanata config {}", source_path.display()))?;
     let root_forms = parse_all(&root_source).context("cannot parse main Kanata config")?;
     let mut source_files = BTreeMap::from([(source_path.to_owned(), root_source.clone())]);
-    let mut include_files = Vec::new();
+    let mut include_files: Vec<(usize, PathBuf, String)> = Vec::new();
     let mut replacements = BTreeMap::new();
     let mut seen_paths = std::collections::BTreeSet::new();
     let config_dir = source_path
@@ -427,11 +435,8 @@ pub fn render_project_with_composer(
         }) {
             bail!("nested includes are not supported: {}", canonical.display());
         }
-        let output_name = format!("include-{}.kbd", include_files.len());
-        let replacement_path = format!("{include_dir_name}/{output_name}");
-        replacements.insert(form.start, format!("(include \"{replacement_path}\")"));
-        source_files.insert(canonical.clone(), text.clone());
-        include_files.push((output_name, canonical, text));
+        include_files.push((form.start, canonical.clone(), text.clone()));
+        source_files.insert(canonical, text);
     }
 
     let mut layer_owners = BTreeMap::new();
@@ -461,6 +466,23 @@ pub fn render_project_with_composer(
         overrides_by_file[*owner].insert(layer.clone(), keys.clone());
     }
 
+    let mut output_includes = Vec::new();
+    for (index, (form_start, path, text)) in include_files.into_iter().enumerate() {
+        let file_overrides = &overrides_by_file[index + 1];
+        if file_overrides.is_empty() {
+            replacements.insert(form_start, include_form(&path)?);
+            continue;
+        }
+        let patched = patch_source(
+            &text,
+            file_overrides,
+            &format!("included Kanata file {}", path.display()),
+        )?;
+        let output_name = format!("include-{}.kbd", output_includes.len());
+        let replacement_path = format!("{include_dir_name}/{output_name}");
+        replacements.insert(form_start, format!("(include \"{replacement_path}\")"));
+        output_includes.push((output_name, patched));
+    }
     let mut rewritten_root = rewrite_includes(&root_source, &replacements)?;
     if include_composer && !has_composer_include {
         if !rewritten_root.ends_with('\n') {
@@ -473,16 +495,6 @@ pub fn render_project_with_composer(
         &overrides_by_file[0],
         &format!("main Kanata file {}", source_path.display()),
     )?;
-    let mut output_includes = Vec::new();
-    for (index, (output_name, path, text)) in include_files.into_iter().enumerate() {
-        let patched = patch_source(
-            &text,
-            &overrides_by_file[index + 1],
-            &format!("included Kanata file {}", path.display()),
-        )?;
-        output_includes.push((output_name, patched));
-    }
-
     let include_dir =
         (!output_includes.is_empty()).then(|| generated_dir(source_path).join(include_dir_name));
     Ok(RenderedConfig {
@@ -611,6 +623,45 @@ pub fn sidecar_dir(path: &Path, contents: &str) -> Option<PathBuf> {
 fn is_generated_include_dir(path: &Path) -> bool {
     std::fs::read_to_string(path.join(GENERATED_INCLUDE_MARKER))
         .is_ok_and(|contents| contents == GENERATED_INCLUDE_MARKER_CONTENT)
+}
+
+pub fn cleanup_stale_sidecars(generated_path: &Path, keep: Option<&Path>) -> Result<()> {
+    let parent = generated_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "cannot read generated config directory {}",
+                    parent.display()
+                )
+            });
+        }
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "cannot read generated config directory entry in {}",
+                parent.display()
+            )
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(".kanman-generated-includes-")
+            || keep == Some(path.as_path())
+            || !is_generated_include_dir(&path)
+        {
+            continue;
+        }
+        cleanup_sidecar(&path)?;
+    }
+    Ok(())
 }
 
 pub fn cleanup_sidecar(path: &Path) -> Result<()> {
@@ -753,6 +804,15 @@ impl GeneratedConfig {
                 if let Err(error) = cleanup_sidecar(include_dir) {
                     log::warn!("{error:#}");
                 }
+            }
+        }
+        if let Err(error) = cleanup_stale_sidecars(&next_generated_path, new_include_dir.as_deref())
+        {
+            log::warn!("{error:#}");
+        }
+        if self.generated_path != next_generated_path {
+            if let Err(error) = cleanup_stale_sidecars(&self.generated_path, None) {
+                log::warn!("{error:#}");
             }
         }
         self.source_path = source_path.to_owned();
@@ -901,6 +961,67 @@ mod tests {
         if let Some(sidecar) = sidecar {
             cleanup_sidecar(&sidecar).unwrap();
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn untouched_includes_reference_original_files_without_copies() {
+        let dir = std::env::temp_dir().join(format!("kanman-untouched-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("config.kbd");
+        let layers_path = dir.join("layers.kbd");
+        let options_path = dir.join("options.kbd");
+        std::fs::write(
+            &source_path,
+            "(defcfg process-unmapped-keys yes)\n(include layers.kbd)\n(include options.kbd)\n",
+        )
+        .unwrap();
+        std::fs::write(&layers_path, "(deflayermap (vim) h left)\n").unwrap();
+        std::fs::write(&options_path, "(defsrc a b)\n(deflayer base a b)\n").unwrap();
+
+        let untouched =
+            render_project(&source_path, &Overrides::new(), ".kanman-validation").unwrap();
+        assert!(untouched.includes.is_empty());
+        assert!(untouched.include_dir.is_none());
+        assert!(untouched
+            .root
+            .contains(&include_form(&layers_path.canonicalize().unwrap()).unwrap()));
+        assert!(untouched
+            .root
+            .contains(&include_form(&options_path.canonicalize().unwrap()).unwrap()));
+
+        let include_dir_name = next_include_dir_name();
+        let rendered = render_project(
+            &source_path,
+            &overrides("vim", &[("h", "right")]),
+            &include_dir_name,
+        )
+        .unwrap();
+        assert_eq!(rendered.includes.len(), 1);
+        assert_eq!(rendered.includes[0].0, "include-0.kbd");
+        assert!(rendered
+            .root
+            .contains(&format!("(include \"{include_dir_name}/include-0.kbd\")")));
+        assert!(rendered
+            .root
+            .contains(&include_form(&options_path.canonicalize().unwrap()).unwrap()));
+        assert!(!rendered.root.contains("include-1.kbd"));
+
+        let generated_path = generated_path(&source_path);
+        let sidecar = write_project(&generated_path, &rendered).unwrap();
+        let sidecar = sidecar.expect("a patched include should create a sidecar");
+        let stale = dir.join(".kanman/.kanman-generated-includes-stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(
+            stale.join(GENERATED_INCLUDE_MARKER),
+            GENERATED_INCLUDE_MARKER_CONTENT,
+        )
+        .unwrap();
+        cleanup_stale_sidecars(&generated_path, Some(&sidecar)).unwrap();
+        assert!(!stale.exists());
+        assert!(sidecar.exists());
+        cleanup_stale_sidecars(&generated_path, None).unwrap();
+        assert!(!sidecar.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
