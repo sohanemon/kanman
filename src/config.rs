@@ -19,8 +19,24 @@ struct RawConfig {
     default_layer: Option<String>,
     kanata_config: Option<PathBuf>,
     composer_source: Option<PathBuf>,
+    composer: Option<RawComposer>,
     #[serde(default)]
     rules: Vec<RawRule>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawComposer {
+    source: Option<PathBuf>,
+    paste_command: Option<RawCommand>,
+    leaders: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCommand {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -42,10 +58,27 @@ pub struct Actions {
     pub fake_key: Option<(String, String)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerConfig {
+    pub source: Option<PathBuf>,
+    pub paste_command: Vec<String>,
+    pub leaders: Vec<String>,
+}
+
+impl Default for ComposerConfig {
+    fn default() -> Self {
+        Self {
+            source: None,
+            paste_command: vec!["wtype".to_owned(), "--".to_owned()],
+            leaders: vec!["S-scln".to_owned()],
+        }
+    }
+}
+
 pub struct Config {
     pub default_layer: Option<String>,
     pub kanata_config: Option<PathBuf>,
-    pub composer_source: Option<PathBuf>,
+    pub composer: ComposerConfig,
     pub rules: Vec<Rule>,
 }
 
@@ -87,8 +120,44 @@ pub fn parse(text: &str, layers: &[String]) -> Result<Config> {
     }
     let has_key_overrides = raw.rules.iter().any(|rule| !rule.keys.is_empty());
     let kanata_config = raw.kanata_config.map(expand_home).transpose()?;
-    let composer_source = raw.composer_source.map(expand_home).transpose()?;
-    if (has_key_overrides || composer_source.is_some()) && kanata_config.is_none() {
+    let mut composer = ComposerConfig::default();
+    if let Some(source) = raw.composer_source {
+        composer.source = Some(expand_home(source)?);
+    }
+    if let Some(raw_composer) = raw.composer {
+        if let Some(source) = raw_composer.source {
+            if composer.source.is_some() {
+                bail!("set either composer.source or legacy composer_source, not both");
+            }
+            composer.source = Some(expand_home(source)?);
+        }
+        if let Some(paste_command) = raw_composer.paste_command {
+            composer.paste_command = match paste_command {
+                RawCommand::One(command) => vec![command],
+                RawCommand::Many(commands) => commands,
+            };
+        }
+        if let Some(leaders) = raw_composer.leaders {
+            composer.leaders = leaders;
+        }
+    }
+    if composer.paste_command.is_empty()
+        || composer
+            .paste_command
+            .iter()
+            .any(|arg| arg.trim().is_empty())
+    {
+        bail!("[composer] paste_command must contain non-blank command arguments");
+    }
+    if composer.leaders.is_empty()
+        || composer
+            .leaders
+            .iter()
+            .any(|leader| leader.trim().is_empty())
+    {
+        bail!("[composer] leaders must contain at least one non-blank key sequence");
+    }
+    if (has_key_overrides || composer.source.is_some()) && kanata_config.is_none() {
         bail!("kanata_config is required when using key overrides or composer generation");
     }
     let rules = raw
@@ -100,7 +169,7 @@ pub fn parse(text: &str, layers: &[String]) -> Result<Config> {
     Ok(Config {
         default_layer: raw.default_layer,
         kanata_config,
-        composer_source,
+        composer,
         rules,
     })
 }
@@ -340,20 +409,51 @@ keys.vim = { h = "left" }
     }
 
     #[test]
-    fn composer_source_accepts_a_file_or_directory_path_and_requires_kanata_config() {
+    fn composer_settings_accept_source_paste_command_and_leaders() {
         let config = parse(
             r#"kanata_config = "~/.config/kanata/config.kbd"
-composer_source = "~/.config/kanata/composer"
+
+[composer]
+source = "~/.config/kanata/composer"
+paste_command = ["wl-copy", "--type", "text/plain"]
+leaders = ["d scln", "S-scln"]
 "#,
             &[],
         )
         .unwrap();
         assert!(config
-            .composer_source
+            .composer
+            .source
             .as_ref()
             .unwrap()
             .ends_with(".config/kanata/composer"));
-        assert!(parse("composer_source = \"sources.toml\"\\n", &[]).is_err());
+        assert_eq!(
+            config.composer.paste_command,
+            ["wl-copy", "--type", "text/plain"]
+        );
+        assert_eq!(config.composer.leaders, ["d scln", "S-scln"]);
+        let defaults = parse("kanata_config = \"config.kbd\"\n", &[]).unwrap();
+        assert_eq!(defaults.composer.paste_command, ["wtype", "--"]);
+        assert_eq!(defaults.composer.leaders, ["S-scln"]);
+        let legacy = parse(
+            "kanata_config = \"config.kbd\"\ncomposer_source = \"legacy.toml\"\n",
+            &[],
+        )
+        .unwrap();
+        assert!(legacy
+            .composer
+            .source
+            .as_ref()
+            .unwrap()
+            .ends_with("legacy.toml"));
+        assert!(parse(
+            "kanata_config = \"config.kbd\"\ncomposer_source = \"legacy.toml\"\n[composer]\nsource = \"sources.toml\"\n",
+            &[],
+        )
+        .is_err());
+        assert!(parse("[composer]\nsource = \"sources.toml\"\n", &[]).is_err());
+        assert!(parse("[composer]\npaste_command = []\n", &[]).is_err());
+        assert!(parse("[composer]\nleaders = []\n", &[]).is_err());
     }
 
     #[test]

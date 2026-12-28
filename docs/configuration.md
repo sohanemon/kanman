@@ -26,7 +26,11 @@ kanman --config ~/.config/kanata/kanman.toml init
 ```toml
 default_layer = "default"
 kanata_config = "~/.config/kanata/config.kbd"
-composer_source = "~/.config/kanata/composer"
+
+[composer]
+source = "~/.config/kanata/composer"
+paste_command = ["wtype", "--"]
+leaders = ["S-scln"]
 
 [[rules]]
 class = "^firefox$"
@@ -37,10 +41,12 @@ layer = "web"
 | --- | --- | --- |
 | `default_layer` | No | Kanata layer to activate when no rule matches; omitted leaves the layer unchanged. |
 | `kanata_config` | With key overrides or composer generation | Main Kanata `.kbd` config. Canonical: `~/.config/kanata/config.kbd`. |
-| `composer_source` | No | Composer TOML file or directory. If omitted, Kanman auto-detects `composer/` beside `kanata_config` when that directory exists. |
+| `composer.source` | No | Composer TOML file or directory. If omitted, Kanman auto-detects `composer/` beside `kanata_config` when that directory exists. |
+| `composer.paste_command` | No | Command string or array of command/argument strings; defaults to `["wtype", "--"]`. The expansion text is appended as the last argument. |
+| `composer.leaders` | No | Kanata key sequences that trigger expansions; defaults to `["S-scln"]`. |
 | `rules` | No | Ordered list of app rules. First matching rule wins. |
 
-`~` expands to `$HOME`. Unknown fields and blank strings are rejected. Only use config files you trust because `on_enter` and `on_leave` can run shell commands.
+`~` expands to `$HOME`. Unknown fields and blank strings are rejected. The old top-level `composer_source` key is still accepted as an alias for `composer.source`; set only one of them. Only use config files you trust because `on_enter` and `on_leave` can run shell commands.
 
 ## Safe live reload
 

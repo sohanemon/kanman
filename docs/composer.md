@@ -4,14 +4,18 @@ The composer generates Kanata sequences that expand short trigger letters into t
 
 ## Source configuration
 
-Set `composer_source` in `kanman.toml` to either one `.toml` file or a directory of top-level `.toml` files:
+Set `composer.source` in `kanman.toml` to either one `.toml` file or a directory of top-level `.toml` files:
 
 ```toml
 kanata_config = "~/.config/kanata/config.kbd"
-composer_source = "~/.config/kanata/composer"
+
+[composer]
+source = "~/.config/kanata/composer"
 ```
 
-If `composer_source` is omitted, Kanman uses `composer/` beside `kanata_config` when that directory exists. `kanata_config` is required for composer generation. Directory sources are read non-recursively and sorted by filename; every source file must have a `.toml` extension.
+The old top-level `composer_source` key is still accepted as an alias for `composer.source`; set only one of them.
+
+If `composer.source` is omitted, Kanman uses `composer/` beside `kanata_config` when that directory exists. `kanata_config` is required for composer generation. Directory sources are read non-recursively and sorted by filename; every source file must have a `.toml` extension.
 
 ## Source files
 
@@ -75,9 +79,9 @@ Kanman writes `~/.config/kanata/.kanman/composer.gen.kbd` (beside the main confi
 - Kanman's private `(deftemplate _seq (name keys action) ...)` template,
 - one `(t! _seq trigger (keys) (macro ...))` entry per trigger.
 
-The private `_seq` template defines both leader sequences (`d scln` and `S-scln`) and prepends backspace cleanup so the leader's `:` is removed before expansion. The generated root config includes `composer.gen.kbd` automatically when composer generation is configured.
+The private `_seq` template defines the configured leader sequences (default: `S-scln`) and prepends backspace cleanup so the leader's `:` is removed before expansion. The generated root config includes `composer.gen.kbd` automatically when composer generation is configured.
 
-Expansions use `(cmd oneman-paste ...)` with raw strings, allowing newlines, backslashes, and Unicode text without Kanata escape issues. `oneman-paste` must be available on `PATH` when a sequence is triggered.
+Expansions use the configured `composer.paste_command` (default: `(cmd wtype -- ...)`) with raw strings, allowing newlines, backslashes, and Unicode text without Kanata escape issues. The configured command must be available on `PATH` when a sequence is triggered.
 
 ## Auto-generation and reload
 

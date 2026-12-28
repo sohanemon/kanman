@@ -37,7 +37,10 @@ kanman
 ```toml
 default_layer = "default"
 kanata_config = "~/.config/kanata/config.kbd"
-# composer_source = "~/.config/kanata/composer"
+# [composer]
+# source = "~/.config/kanata/composer"
+# paste_command = ["wtype", "--"]
+# leaders = ["S-scln"]
 
 [[rules]]
 class = "^firefox$"
@@ -78,7 +81,7 @@ Use `kanman generate` when you only want to generate files without running Kanat
 - Linux with Hyprland, Sway, Niri, or X11
 - [Kanata](https://github.com/jtroo/kanata) on `PATH`
 - `pgrep` from `procps` and `kill` for replacing running processes
-- `oneman-paste` only if you use composer expansions
+- your configured `composer.paste_command` (default `wtype`) only if you use composer expansions
 - Rust toolchain and mise to build from source
 
 Kanman launches Kanata with its TCP server enabled, so you do not need to manage a separate Kanata restart script.

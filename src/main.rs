@@ -94,10 +94,15 @@ fn init_config(path: &Path) -> Result<()> {
 #
 # NOTE: Change this if your Kanata config is stored elsewhere.
 kanata_config = "~/.config/kanata/config.kbd"
-# NOTE: Composer input can be one TOML file or a directory of TOML files.
-# If omitted, kanman uses composer/ next to kanata_config when present.
-# composer_source = "~/.config/kanata/composer"
 # NOTE: Run `kanman` to generate files and start Kanata. `kanman generate` only generates files.
+# [composer]
+# source = "~/.config/kanata/composer"
+# paste_command = ["wtype", "--"]
+# leaders = ["S-scln"]
+# NOTE: source can be one TOML file or a directory of TOML files. If omitted,
+# kanman uses composer/ next to kanata_config when present.
+# paste_command accepts a command string or an array of command/argument strings.
+# leaders are Kanata key sequences that invoke composer expansions.
 #
 # NOTE: Uncomment and customize a rule to enable behavior.
 # [[rules]]
@@ -170,7 +175,7 @@ fn generate_config_for(config: &config::Config) -> Result<()> {
     let source_path = config.kanata_config.as_deref();
     let composer_source = resolve_composer_source(config);
     if !has_key_overrides && composer_source.is_none() {
-        bail!("no key overrides or composer source configured; set composer_source or add [rules.keys.<layer>]");
+        bail!("no key overrides or composer source configured; set [composer] source or add [rules.keys.<layer>]");
     }
     if has_key_overrides {
         validate_rule_overrides(
@@ -206,7 +211,7 @@ fn generate_config_for(config: &config::Config) -> Result<()> {
 }
 
 fn resolve_composer_source(config: &config::Config) -> Option<PathBuf> {
-    config.composer_source.clone().or_else(|| {
+    config.composer.source.clone().or_else(|| {
         let config_path = config.kanata_config.as_deref()?;
         let source = config::parent_or_current(config_path).join("composer");
         source.is_dir().then_some(source)
@@ -219,7 +224,7 @@ fn update_composer(config: &config::Config, source: &Path) -> Result<bool> {
         .as_deref()
         .context("kanata_config is required for composer generation")?;
     let output = composer::output_path(kanata_config);
-    let Some(update) = composer::generate(source, &output)? else {
+    let Some(update) = composer::generate(source, &output, &config.composer)? else {
         return Ok(false);
     };
     if let Err(error) = validate_generated_composer(kanata_config) {
