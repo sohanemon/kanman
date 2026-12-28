@@ -25,10 +25,10 @@ Use it wherever you would normally launch `kanata`.
 mise run install
 kanman init
 $EDITOR ~/.config/kanata/kanman.toml
-kanman
+kanman doctor
 ```
 
-`kanman init` creates a commented starter config and never overwrites an existing file. To keep Kanman and its Kanata child supervised across the desktop session, install the [systemd user service](docs/startup.md#keep-kanman-and-kanata-running).
+`kanman init` creates the starter config when missing, validates the Kanata config, installs the user service when missing, and enables/starts it. Existing config and service files are preserved.
 
 ## Configuration
 

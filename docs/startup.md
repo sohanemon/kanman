@@ -34,16 +34,14 @@ You can edit and save normally; broken intermediate saves do not break your acti
 
 The repository includes [`systemd/kanman.service`](../systemd/kanman.service), which starts Kanman with the graphical session. Kanman starts and owns Kanata; do not enable a separate Kanata service alongside it. If Kanman exits unexpectedly or its Kanata child exits, systemd restarts Kanman, which validates the current config before replacing processes and starting again. A config that fails validation is not used.
 
-Install and enable the user service:
+Bootstrap the config and user service with one command:
 
 ```sh
-mkdir -p ~/.config/systemd/user
-ln -sf "$PWD/systemd/kanman.service" ~/.config/systemd/user/kanman.service
-systemctl --user daemon-reload
-systemctl --user enable --now kanman.service
+kanman init
+kanman doctor
 ```
 
-The link command assumes it is run from the Kanman repository root. Check status and logs with:
+`kanman init` preserves existing config and service files. If no service exists, it installs one using the current Kanman executable, selected config, and port; it then reloads systemd and enables/starts the service. If an existing service does not select the requested config or port, initialization stops without overwriting it. Kanata and its source config must already be installed/available. Check status and logs with:
 
 ```sh
 systemctl --user status kanman.service

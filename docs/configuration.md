@@ -19,7 +19,7 @@ kanman init
 kanman --config ~/.config/kanata/kanman.toml init
 ```
 
-`kanman init` creates a commented starter file and refuses to overwrite an existing file. The generated example rule is commented out, so it has no effect until enabled.
+`kanman init` creates the commented starter file only when it is missing, then validates the Kanata config and installs/starts the user service. Existing config and service files are preserved. The generated example rule is commented out, so it has no effect until enabled. Run `kanman doctor` to check the completed setup.
 
 ## Top-level fields
 
@@ -40,7 +40,7 @@ layer = "web"
 | Field | Required | Purpose |
 | --- | --- | --- |
 | `default_layer` | No | Kanata layer to activate when no rule matches; omitted leaves the layer unchanged. |
-| `kanata_config` | With key overrides or composer generation | Main Kanata `.kbd` config. Canonical: `~/.config/kanata/config.kbd`. |
+| `kanata_config` | Required for `kanman init` and generated key/composer configs | Main Kanata `.kbd` config. Canonical: `~/.config/kanata/config.kbd`. |
 | `composer.source` | No | Composer TOML file or directory. If omitted, Kanman auto-detects `composer/` beside `kanata_config` when that directory exists. |
 | `composer.paste_command` | No | Command string or array of command/argument strings; defaults to `["wtype", "--"]`. The expansion text is appended as the last argument. |
 | `composer.leaders` | No | Kanata key sequences that trigger expansions; defaults to `["S-scln"]`. |

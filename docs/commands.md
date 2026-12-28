@@ -4,7 +4,7 @@
 Usage: kanman [OPTIONS] [COMMAND]
 
 Commands:
-  init                      Create a starter config without overwriting an existing config
+  init                      Initialize config and install/start the user service
   generate                  Generate key-override and composer config files
   doctor                    Check config, generated files, service, runtime, and window detection
   layers                    List Kanata layers as JSON
@@ -45,7 +45,9 @@ kanman init
 kanman --config ~/.config/kanata/kanman.toml init
 ```
 
-Creates a starter config at the selected path. Refuses to overwrite an existing file.
+Creates the starter config only if missing, validates the selected Kanata config, generates configured files, installs the user systemd service only if missing, then reloads systemd and enables/starts `kanman.service`. Existing config and service files are preserved. If an existing unit does not select the requested config or port, initialization stops rather than replacing it. Kanata and the Kanata source config must already be available.
+
+A newly installed unit uses the current Kanman executable and selected config path/port. For the service, `kanata_config` must be absolute or use `~/...`; relative paths are rejected because systemd starts from a different working directory. Run `kanman doctor` after initialization to verify the setup.
 
 ## `generate`
 
