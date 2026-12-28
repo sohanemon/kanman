@@ -1,6 +1,6 @@
 # App rules, layers, and actions
 
-Rules are declared as ordered `[[rules]]` tables. The first rule whose `class` and `title` match the focused window wins.
+Rules are declared as ordered `[[rules]]` tables. Every rule whose `class` and `title` match the focused window is active; overlapping rules compose. Declaration order breaks conflicts: earlier rules have priority for `layer` and for the same `keys` mapping.
 
 ```toml
 default_layer = "default"
@@ -34,12 +34,12 @@ layer = "terminal"
 | `on_leave` | Action table | Runs when this rule is replaced by another rule or by no matching rule. |
 | `keys` | Table | Per-app Kanata key overrides; see [key-overrides.md](key-overrides.md). |
 
-Regex matching is case-sensitive and uses Rust's `regex` syntax. Each rule must define at least one field.
+Regex matching is case-sensitive and uses Rust's `regex` syntax. Each rule must define at least one field. A window class can match multiple rules; for example `^[Ww]aydroid$` and `^[Ww]aydroid.*` both match `Waydroid`, so the exact rule adds its mappings on top of the wildcard rule's mappings.
 
 ## Layers
 
-- If a rule matches and sets `layer`, Kanman switches to that layer.
-- If a rule matches without `layer`, Kanman leaves the current layer unchanged while still applying any `on_enter` or `on_leave` behavior.
+- If one or more rules match, Kanman switches to the layer set by the first matching rule that defines `layer`.
+- If matching rules exist but none defines `layer`, Kanman leaves the current layer unchanged while still applying their key overrides and lifecycle actions.
 - If no rule matches and `default_layer` is set, Kanman switches to `default_layer`.
 - If no rule matches and `default_layer` is omitted, Kanman leaves the current layer unchanged.
 
@@ -58,7 +58,7 @@ on_leave = { cmd = "notify-send 'Left'" }
 - `fake_key = ["name", "action"]` sends a Kanata fake-key action. `action` is case-insensitive and accepts `Press`, `Release`, `Tap`, or `Toggle`.
 - A table may contain both `cmd` and `fake_key`; at least one must be present.
 
-`on_enter` runs once when focus enters a rule. `on_leave` runs once when focus moves away from it. A title change that keeps the same rule active does not trigger either action.
+Every rule has its own lifecycle. `on_enter` runs when that rule starts matching the focused window. `on_leave` runs when that rule stops matching. When several rules match, their `on_enter` and `on_leave` actions run in declaration order. A focus change that keeps the same matching rule set active does not trigger either action.
 
 ## Example: focus changes
 
@@ -67,3 +67,19 @@ With the Firefox rule above:
 1. Focus moves from a terminal to Firefox: the terminal rule's `on_leave` runs, Firefox's `layer = "web"` is applied, and Firefox's `on_enter` runs.
 2. Focus moves to an unmapped app: Firefox's `on_leave` runs and `default_layer = "default"` is applied.
 3. If Kanata requests fail while watching, the error is logged and Kanman retries on the next focus change.
+
+## Overlapping example
+
+```toml
+[[rules]]
+class = "^[Ww]aydroid$"
+[rules.keys.alt_layer]
+"[" = "(cmd onedroid cmd back)"
+
+[[rules]]
+class = "^[Ww]aydroid.*"
+[rules.keys.alt_layer]
+"]" = "(cmd onedroid cmd home)"
+```
+
+For an exact `Waydroid` class, both rules match: the merged `alt_layer` contains both `[` and `]`. Other `Waydroid.*` classes match only the wildcard rule and receive only `]`.

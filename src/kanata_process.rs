@@ -15,6 +15,19 @@ pub struct RunningKanata {
     child: Child,
 }
 
+impl RunningKanata {
+    pub fn ensure_running(&mut self) -> Result<()> {
+        if let Some(status) = self
+            .child
+            .try_wait()
+            .context("cannot check Kanata process status")?
+        {
+            bail!("Kanata exited unexpectedly: {status}");
+        }
+        Ok(())
+    }
+}
+
 impl Drop for RunningKanata {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
@@ -258,5 +271,20 @@ mod tests {
     fn detects_current_process_as_running() {
         assert!(process_running(std::process::id()));
         assert!(!process_running(u32::MAX));
+    }
+
+    #[test]
+    fn reports_when_managed_kanata_exits() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        let mut running = super::RunningKanata { child };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(running
+            .ensure_running()
+            .unwrap_err()
+            .to_string()
+            .contains("Kanata exited unexpectedly"));
     }
 }

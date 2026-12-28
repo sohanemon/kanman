@@ -303,12 +303,16 @@ impl ConfigFile {
     }
 }
 
-/// Index of the first matching rule.
-pub fn find(rules: &[Rule], win: &Window) -> Option<usize> {
+/// NOTE: Return all matching rule indices in declaration order.
+pub fn matching(rules: &[Rule], win: &Window) -> Vec<usize> {
     let ok = |re: &Option<Regex>, s: &str| re.as_ref().is_none_or(|re| re.is_match(s));
     rules
         .iter()
-        .position(|r| ok(&r.class, &win.class) && ok(&r.title, &win.title))
+        .enumerate()
+        .filter_map(|(index, rule)| {
+            (ok(&rule.class, &win.class) && ok(&rule.title, &win.title)).then_some(index)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -478,8 +482,8 @@ leaders = ["d scln", "S-scln"]
             title: "x".into(),
         };
         assert_eq!(config.default_layer.as_deref(), Some("base"));
-        assert_eq!(find(&config.rules, &win("firefox")), Some(0));
-        assert_eq!(find(&config.rules, &win("kitty")), None);
+        assert_eq!(matching(&config.rules, &win("firefox")), vec![0]);
+        assert_eq!(matching(&config.rules, &win("kitty")), Vec::<usize>::new());
         assert_eq!(
             config.rules[0].on_enter.as_ref().unwrap().cmd.as_deref(),
             Some("notify-send focused")
@@ -509,5 +513,30 @@ leaders = ["d scln", "S-scln"]
         ] {
             assert!(parse(bad, &layers).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn returns_all_overlapping_rule_matches() {
+        let config = parse(
+            r#"
+                [[rules]]
+                class = "^[Ww]aydroid$"
+
+                [[rules]]
+                class = "^[Ww]aydroid.*"
+
+                [[rules]]
+                class = "^[Ww]aydroid\\.Game$"
+            "#,
+            &[],
+        )
+        .unwrap();
+        let win = |c: &str| Window {
+            class: c.into(),
+            title: "x".into(),
+        };
+        assert_eq!(matching(&config.rules, &win("Waydroid")), vec![0, 1]);
+        assert_eq!(matching(&config.rules, &win("Waydroid.Game")), vec![1, 2]);
+        assert_eq!(matching(&config.rules, &win("Other")), Vec::<usize>::new());
     }
 }

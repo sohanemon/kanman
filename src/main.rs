@@ -326,6 +326,29 @@ fn run_cmd(cmd: String) {
     );
 }
 
+fn active_layer<'a>(config: &'a config::Config, matched: &[usize]) -> Option<&'a str> {
+    if matched.is_empty() {
+        config.default_layer.as_deref()
+    } else {
+        matched
+            .iter()
+            .find_map(|index| config.rules[*index].layer.as_deref())
+    }
+}
+
+fn merged_overrides(rules: &[config::Rule], matched: &[usize]) -> kbd::Overrides {
+    let mut overrides = kbd::Overrides::new();
+    for index in matched {
+        for (layer, keys) in &rules[*index].keys {
+            let target = overrides.entry(layer.clone()).or_default();
+            for (key, action) in keys {
+                target.entry(key.clone()).or_insert_with(|| action.clone());
+            }
+        }
+    }
+    overrides
+}
+
 fn focus_window(
     win: wm::Window,
     config: &config::Config,
@@ -333,14 +356,23 @@ fn focus_window(
     mut generated: Option<&mut kbd::GeneratedConfig>,
     kanata: &mut Kanata,
     last_window: &mut Option<wm::Window>,
-    last_rule: &mut Option<usize>,
+    last_rules: &mut Vec<usize>,
 ) {
     log::info!("window: {win:?}");
-    let found = config::find(&config.rules, &win);
-    let entered = found != *last_rule;
+    let matched = config::matching(&config.rules, &win);
+    let entered = matched
+        .iter()
+        .copied()
+        .filter(|index| !last_rules.contains(index))
+        .collect::<Vec<_>>();
+    let left = last_rules
+        .iter()
+        .copied()
+        .filter(|index| !matched.contains(index))
+        .collect::<Vec<_>>();
     let result = (|| -> Result<()> {
-        if let Some(previous) = (*last_rule).filter(|previous| Some(*previous) != found) {
-            if let Some(actions) = &config.rules[previous].on_leave {
+        for index in left {
+            if let Some(actions) = &config.rules[index].on_leave {
                 run_actions(actions, kanata)?;
             }
         }
@@ -350,14 +382,13 @@ fn focus_window(
         } else {
             None
         };
+        let active_layer = active_layer(config, &matched);
         let key_source_path = config
             .kanata_config
             .as_deref()
             .context("kanata_config is required for key override reloads")?;
         if let Some(generated) = generated.as_mut() {
-            let overrides = found
-                .map(|index| config.rules[index].keys.clone())
-                .unwrap_or_default();
+            let overrides = merged_overrides(&config.rules, &matched);
             let include_composer = resolve_composer_source(config).is_some();
             match generated.apply(
                 key_source_path,
@@ -387,37 +418,24 @@ fn focus_window(
             did_reload = true;
         }
         if did_reload {
-            let restore_layer = found
-                .and_then(|index| config.rules[index].layer.as_deref())
-                .or_else(|| {
-                    found
-                        .is_none()
-                        .then_some(config.default_layer.as_deref())
-                        .flatten()
-                })
-                .or(layer_before_reload.as_deref());
-            if let Some(layer) = restore_layer {
+            if let Some(layer) = active_layer.or(layer_before_reload.as_deref()) {
                 kanata.change_layer(layer)?;
             }
-            if !entered {
-                if let Some(actions) = found.and_then(|index| config.rules[index].on_enter.as_ref())
-                {
-                    reapply_held_fake_key(actions, kanata)?;
+            for index in &matched {
+                if !entered.contains(index) {
+                    if let Some(actions) = &config.rules[*index].on_enter {
+                        reapply_held_fake_key(actions, kanata)?;
+                    }
                 }
             }
         }
-        if let Some(i) = found {
-            let rule = &config.rules[i];
-            if let Some(layer) = &rule.layer {
-                kanata.change_layer(layer)?;
-            }
-            if entered {
-                if let Some(actions) = &rule.on_enter {
-                    run_actions(actions, kanata)?;
-                }
-            }
-        } else if let Some(layer) = &config.default_layer {
+        if let Some(layer) = active_layer {
             kanata.change_layer(layer)?;
+        }
+        for index in entered {
+            if let Some(actions) = &config.rules[index].on_enter {
+                run_actions(actions, kanata)?;
+            }
         }
         Ok(())
     })();
@@ -426,7 +444,7 @@ fn focus_window(
         Err(e) => log::error!("{e:#}"),
         Ok(()) => {
             *last_window = Some(win);
-            *last_rule = found;
+            *last_rules = matched;
         }
     }
 }
@@ -621,7 +639,7 @@ fn run() -> Result<()> {
         None => {
             let wm = wm::Wm::detect()?;
             let path = args.config.unwrap_or_else(default_config);
-            let (_running_kanata, mut kanata) =
+            let (mut running_kanata, mut kanata) =
                 start_kanata_for_config(&path, args.port, &mut kanata)?;
             let layers = kanata.layer_names()?;
             let mut loaded = config::ConfigFile::load(&path, &layers)?;
@@ -646,7 +664,7 @@ fn run() -> Result<()> {
             let mut watcher =
                 watch_current_config(&path, loaded.config(), generated.as_ref(), tx.clone())?;
             let mut last_window: Option<wm::Window> = None;
-            let mut last_rule = None;
+            let mut last_rules = Vec::new();
             let mut last_reload_error: Option<String> = None;
             let mut pending = None;
             focus_window(
@@ -656,14 +674,16 @@ fn run() -> Result<()> {
                 generated.as_mut(),
                 &mut kanata,
                 &mut last_window,
-                &mut last_rule,
+                &mut last_rules,
             );
             loop {
+                running_kanata.ensure_running()?;
                 let event = match pending.take() {
                     Some(event) => event,
-                    None => match rx.recv() {
+                    None => match rx.recv_timeout(Duration::from_secs(1)) {
                         Ok(event) => event,
-                        Err(_) => bail!("event channel closed"),
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => bail!("event channel closed"),
                     },
                 };
                 match event {
@@ -698,7 +718,7 @@ fn run() -> Result<()> {
                                     )?,
                                 );
                                 if let Some(win) = last_window.take() {
-                                    last_rule = None;
+                                    last_rules.clear();
                                     focus_window(
                                         win,
                                         loaded.config(),
@@ -706,7 +726,7 @@ fn run() -> Result<()> {
                                         generated.as_mut(),
                                         &mut kanata,
                                         &mut last_window,
-                                        &mut last_rule,
+                                        &mut last_rules,
                                     );
                                 }
                             }
@@ -731,7 +751,7 @@ fn run() -> Result<()> {
                                     generated.as_mut(),
                                     &mut kanata,
                                     &mut last_window,
-                                    &mut last_rule,
+                                    &mut last_rules,
                                 );
                             }
                         }
@@ -755,7 +775,7 @@ fn run() -> Result<()> {
                                 generated.as_mut(),
                                 &mut kanata,
                                 &mut last_window,
-                                &mut last_rule,
+                                &mut last_rules,
                             );
                         }
                     }
@@ -771,7 +791,7 @@ fn run() -> Result<()> {
                             generated.as_mut(),
                             &mut kanata,
                             &mut last_window,
-                            &mut last_rule,
+                            &mut last_rules,
                         );
                     }
                     AppEvent::ConfigWatchError(error) => {
@@ -915,5 +935,50 @@ mod tests {
             args.command,
             Some(AppCommand::Key { name, action }) if name == "caps" && action == "tap"
         ));
+    }
+
+    #[test]
+    fn merges_key_overrides_and_layers_for_overlapping_rules() {
+        let config = config::parse(
+            r#"
+                kanata_config = "/tmp/config.kbd"
+
+                [[rules]]
+                class = "^[Ww]aydroid$"
+                layer = "exact"
+                [rules.keys.alt_layer]
+                "[" = "(cmd back)"
+                h = "(cmd exact-h)"
+
+                [[rules]]
+                class = "^[Ww]aydroid.*"
+                layer = "wild"
+                [rules.keys.alt_layer]
+                "]" = "(cmd home)"
+                h = "(cmd wild-h)"
+            "#,
+            &[],
+        )
+        .unwrap();
+        let win = |class: &str| wm::Window {
+            class: class.into(),
+            title: "x".into(),
+        };
+
+        let exact = config::matching(&config.rules, &win("Waydroid"));
+        assert_eq!(exact, vec![0, 1]);
+        assert_eq!(active_layer(&config, &exact), Some("exact"));
+        let overrides = merged_overrides(&config.rules, &exact);
+        assert_eq!(overrides["alt_layer"]["["], "(cmd back)");
+        assert_eq!(overrides["alt_layer"]["]"], "(cmd home)");
+        assert_eq!(overrides["alt_layer"]["h"], "(cmd exact-h)");
+
+        let wildcard = config::matching(&config.rules, &win("Waydroid.Game"));
+        assert_eq!(wildcard, vec![1]);
+        assert_eq!(active_layer(&config, &wildcard), Some("wild"));
+        let overrides = merged_overrides(&config.rules, &wildcard);
+        assert_eq!(overrides["alt_layer"]["]"], "(cmd home)");
+        assert_eq!(overrides["alt_layer"]["h"], "(cmd wild-h)");
+        assert!(!overrides["alt_layer"].contains_key("["));
     }
 }

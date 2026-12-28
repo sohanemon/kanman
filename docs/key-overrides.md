@@ -1,6 +1,6 @@
 # Per-app key overrides
 
-A rule can override selected keys in one or more Kanata layers while it matches. Other mappings in each targeted `deflayermap` stay unchanged.
+A rule can override selected keys in one or more Kanata layers while it matches. When several rules match the same window, their overrides are merged; if two rules target the same layer and key, the earlier rule wins. Other mappings in each targeted `deflayermap` stay unchanged.
 
 ## Config example
 
@@ -56,7 +56,7 @@ Kanman does not create a separate include with only the changed keys. That would
 - The new generated root and include copies are written, then Kanata is asked to reload.
 - If generation fails or Kanata rejects the reload, Kanman logs the error and restores the previous generated file and include directory.
 - After a successful reload, Kanman cleans up old generated include directories.
-- After a successful reload, Kanman reapplies the active rule's layer and any held `on_enter` fake key.
+- After a successful reload, Kanman reapplies the active rules' layer and any held `on_enter` fake keys.
 
 Example workflow:
 

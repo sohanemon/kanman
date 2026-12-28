@@ -30,6 +30,28 @@ Kanman is designed to stay usable while you edit:
 
 You can edit and save normally; broken intermediate saves do not break your active keyboard setup.
 
+## Keep Kanman and Kanata running
+
+The repository includes [`systemd/kanman.service`](../systemd/kanman.service), which starts Kanman with the graphical session. Kanman starts and owns Kanata; do not enable a separate Kanata service alongside it. If Kanman exits unexpectedly or its Kanata child exits, systemd restarts Kanman, which validates the current config before replacing processes and starting again. A config that fails validation is not used.
+
+Install and enable the user service:
+
+```sh
+mkdir -p ~/.config/systemd/user
+ln -sf "$PWD/systemd/kanman.service" ~/.config/systemd/user/kanman.service
+systemctl --user daemon-reload
+systemctl --user enable --now kanman.service
+```
+
+The link command assumes it is run from the Kanman repository root. Check status and logs with:
+
+```sh
+systemctl --user status kanman.service
+journalctl --user -u kanman.service -f
+```
+
+To use the interactive terminal instead, stop the service first with `systemctl --user stop kanman.service`, then run `kanman`.
+
 ## Generated file layout
 
 All generated files live in `.kanman/` beside `kanata_config`:
