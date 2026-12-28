@@ -1,6 +1,6 @@
 # One-command startup
 
-`kanman` runs Kanata and owns the full local startup flow. No separate restart script is needed.
+Use `kanman` wherever you normally run `kanata`. It owns the full local startup flow: generation, validation, process replacement, starting Kanata, and live watching. No separate restart script is needed.
 
 ## What running `kanman` does
 
@@ -14,9 +14,21 @@
 3. Validates the selected Kanata config with `kanata --check`.
 4. Replaces any running `kanman` process, then stops any running `kanata` process with SIGTERM (using SIGKILL if needed) and waits for it to exit.
 5. Starts Kanata with `--cfg <config> -p <address>`.
-6. Waits until Kanata's TCP server responds, then watches focus changes.
+6. Waits until Kanata's TCP server responds.
+7. Watches focus changes, `kanman.toml`, Kanata config and direct includes, and composer sources.
 
 If generated files exist and are required, Kanata starts with `.kanman/kanman.gen.kbd`. Otherwise Kanata starts with the configured source file, normally `~/.config/kanata/config.kbd`.
+
+## Safe live reload
+
+Kanman is designed to stay usable while you edit:
+
+- A valid config or Kanata change is generated, validated, and reloaded automatically.
+- An invalid `kanman.toml` logs an error and keeps the previous valid config.
+- A Kanata change that fails `kanata --check` or reload is rolled back, leaving the last working config active.
+- Composer changes use the same validation and rollback flow.
+
+You can edit and save normally; broken intermediate saves do not break your active keyboard setup.
 
 ## Generated file layout
 

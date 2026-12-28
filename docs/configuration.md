@@ -42,13 +42,14 @@ layer = "web"
 
 `~` expands to `$HOME`. Unknown fields and blank strings are rejected. Only use config files you trust because `on_enter` and `on_leave` can run shell commands.
 
-## Live reload
+## Safe live reload
 
-While watching focus, Kanman uses filesystem notifications rather than polling:
+While running, Kanman uses filesystem notifications instead of polling and keeps the last valid setup active:
 
 - Saving a valid `kanman.toml` reloads it after a short debounce and immediately reapplies rules to the focused window.
 - Saving an invalid or unreadable config logs the error and keeps the previous valid config.
-- Saving `kanata_config`, a directly included Kanata file, or a composer source triggers regeneration and reload of the affected generated files.
+- Saving `kanata_config`, a directly included Kanata file, or a composer source triggers generation, validation, and reload of the affected generated files.
+- If validation or reload fails, the previous generated output is restored so the active setup keeps working.
 
 ```sh
 $EDITOR ~/.config/kanata/kanman.toml

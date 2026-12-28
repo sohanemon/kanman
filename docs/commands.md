@@ -35,7 +35,7 @@ kanman layer --port 5829
 kanman
 ```
 
-Generates configured files, validates the selected Kanata config, replaces any running Kanman and Kanata processes, starts Kanata, and watches window focus. Press Ctrl+C to stop.
+Generates configured files, validates the selected Kanata config, replaces any running Kanman and Kanata processes, starts Kanata, and watches window focus, config files, and composer sources. Valid changes hot reload; invalid changes leave the previous working setup active.
 
 ## `init`
 

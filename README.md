@@ -1,6 +1,23 @@
 # kanman
 
-App-aware Kanata layer switcher for Linux. `kanman` follows the focused window, switches Kanata layers, runs enter/leave actions, applies per-app key overrides, and generates composer expansions.
+**One command for a live, app-aware Kanata setup.**
+
+Kanman is a developer-friendly keyboard manager for Linux. It replaces your `kanata` invocation: start one process and Kanman handles config generation, validation, restarts, focused-window layers, and safe hot reload.
+
+```sh
+kanman
+```
+
+Use it wherever you would normally launch `kanata`.
+
+## Why Kanman
+
+- **Replace `kanata` with `kanman`** — Kanman starts Kanata with the right config, TCP port, and generated files. It replaces any running Kanman/Kanata instance cleanly.
+- **Focus-aware layers** — switch Kanata layers based on the focused window class or title.
+- **Safe live reload** — Kanman watches `kanman.toml`, your Kanata config and direct includes, and composer sources. Valid changes regenerate, validate, and reload automatically. Invalid changes log an error and keep the last working configuration running.
+- **Per-app key overrides** — patch keys for specific apps without editing your source `.kbd` files.
+- **Composer expansions** — manage text expansions from simple TOML files instead of hand-written Kanata sequences.
+- **Clean generated state** — all generated files live under `.kanman/` beside your Kanata config. Writes are atomic and stale generated include directories are cleaned up.
 
 ## Quick start
 
@@ -11,33 +28,67 @@ $EDITOR ~/.config/kanata/kanman.toml
 kanman
 ```
 
-Running `kanman` is the only command needed: it generates configured files, validates them, replaces any running Kanman and Kanata processes, starts Kanata, and watches window focus. Use `kanman generate` when you only want to generate files.
+`kanman init` creates a commented starter config and never overwrites an existing file.
+
+## Configuration
+
+`kanman` reads `~/.config/kanata/kanman.toml` by default:
+
+```toml
+default_layer = "default"
+kanata_config = "~/.config/kanata/config.kbd"
+# composer_source = "~/.config/kanata/composer"
+
+[[rules]]
+class = "^firefox$"
+layer = "web"
+on_enter = { cmd = "notify-send 'Entered Firefox'" }
+on_leave = { cmd = "notify-send 'Left Firefox'" }
+```
+
+Save the file while Kanman is running. It reloads automatically, and a broken edit will not interrupt your keyboard.
+
+## How startup works
+
+Running `kanman` without a subcommand:
+
+1. Loads the config and detects the window manager.
+2. Generates `.kanman/kanman.gen.kbd` and `.kanman/composer.gen.kbd` when configured.
+3. Validates the Kanata config with `kanata --check`.
+4. Replaces any running Kanman and Kanata processes.
+5. Starts Kanata and waits for its TCP server.
+6. Watches window focus, config changes, and generated inputs.
+
+Use `kanman generate` when you only want to generate files without running Kanata.
 
 ## Documentation
 
-| Feature | Documentation |
+| Topic | What it covers |
 | --- | --- |
-| One-command startup and generated files | [docs/startup.md](docs/startup.md) |
-| Configuration discovery and live reload | [docs/configuration.md](docs/configuration.md) |
-| App rules, layers, and enter/leave actions | [docs/app-rules.md](docs/app-rules.md) |
-| Per-app Kanata key overrides | [docs/key-overrides.md](docs/key-overrides.md) |
-| Composer text expansions | [docs/composer.md](docs/composer.md) |
-| Window detection and focus events | [docs/window-detection.md](docs/window-detection.md) |
-| CLI commands | [docs/commands.md](docs/commands.md) |
+| [Startup and generated files](docs/startup.md) | One-command lifecycle, validation, restarts, and `.kanman/` layout |
+| [Configuration](docs/configuration.md) | Config discovery, fields, and safe live reload |
+| [App rules](docs/app-rules.md) | Window matching, layers, and enter/leave actions |
+| [Key overrides](docs/key-overrides.md) | Per-app Kanata action overrides |
+| [Composer](docs/composer.md) | TOML-based text expansions |
+| [Window detection](docs/window-detection.md) | Supported window managers and focus events |
+| [CLI commands](docs/commands.md) | Commands, options, and inspection tools |
 
 ## Requirements
 
 - Linux with Hyprland, Sway, Niri, or X11
-- [Kanata](https://github.com/jtroo/kanata) on `PATH`, with its TCP server enabled by Kanata's `-p` option
-- `pgrep` from `procps` and `kill` to replace running Kanman and Kanata processes
-- `oneman-paste` on `PATH` for composer expansions
+- [Kanata](https://github.com/jtroo/kanata) on `PATH`
+- `pgrep` from `procps` and `kill` for replacing running processes
+- `oneman-paste` only if you use composer expansions
 - Rust toolchain and mise to build from source
 
-## Build and install
+Kanman launches Kanata with its TCP server enabled, so you do not need to manage a separate Kanata restart script.
+
+## Development
 
 ```sh
-mise run build              # binary at target/release/kanman
-mise run install            # installs to ~/.local/bin/kanman
+mise run format   # cargo fmt
+mise run lint     # clippy with warnings denied
+mise run test     # cargo test
+mise run build    # release binary
+mise run install  # install to ~/.local/bin/kanman
 ```
-
-Check the built binary with `kanman --help`.
