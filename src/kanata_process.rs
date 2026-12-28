@@ -44,11 +44,11 @@ pub fn restart(
 ) -> Result<(RunningKanata, Kanata)> {
     let generated = generated.filter(|path| path.is_file());
     let active_config = generated.unwrap_or(config);
-    println!("kanman: validating {}", active_config.display());
+    log::info!("validating {}", active_config.display());
     check(active_config)?;
-    println!("kanman: replacing any running Kanman process");
+    log::info!("replacing any running Kanman process");
     stop_existing()?;
-    println!("kanman: starting Kanata with {}", active_config.display());
+    log::info!("starting Kanata with {}", active_config.display());
 
     let child = Command::new("kanata")
         .args(start_args(config, generated, port))
@@ -80,7 +80,7 @@ pub fn check(config: &Path) -> Result<()> {
 fn stop_existing() -> Result<()> {
     // NOTE: Stop old Kanman first so it cannot interfere or leave a zombie Kanata behind.
     stop_processes("kanman", Some(std::process::id()))?;
-    println!("kanman: replacing any running Kanata process");
+    log::info!("replacing any running Kanata process");
     stop_processes("kanata", None)?;
     Ok(())
 }

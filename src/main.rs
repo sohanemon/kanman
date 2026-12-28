@@ -1,5 +1,6 @@
 mod composer;
 mod config;
+mod doctor;
 mod kanata;
 mod kanata_process;
 mod kbd;
@@ -9,6 +10,9 @@ use anyhow::{bail, Context, Result};
 use clap::{ArgAction, Parser, Subcommand};
 use kanata::Kanata;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use simplelog::{
+    format_description, ColorChoice, CombinedLogger, ConfigBuilder, TermLogger, TerminalMode,
+};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -23,6 +27,8 @@ enum AppCommand {
     Init,
     /// Generate Kanata key-override and composer config files.
     Generate,
+    /// Check config, generated files, service, runtime, and window detection.
+    Doctor,
     /// List Kanata layers as JSON.
     Layers,
     /// Show the current layer, or switch to NAME.
@@ -54,7 +60,7 @@ struct Args {
     /// Config file (default: first existing supported XDG path).
     #[arg(short, long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
-    /// More logs (-v info, -vv debug).
+    /// More logs (-v debug, -vv trace).
     #[arg(short, long, action = ArgAction::Count, global = true)]
     verbose: u8,
     /// Log errors only.
@@ -130,7 +136,7 @@ kanata_config = "~/.config/kanata/config.kbd"
         .with_context(|| format!("cannot create config {}", path.display()))?;
     file.write_all(EXAMPLE.as_bytes())
         .with_context(|| format!("cannot write config {}", path.display()))?;
-    println!("initialized config {}", path.display());
+    log::info!("initialized config {}", path.display());
     Ok(())
 }
 
@@ -188,7 +194,7 @@ fn generate_config_for(config: &config::Config) -> Result<()> {
         if changed {
             let kanata_config =
                 source_path.context("kanata_config is required for composer generation")?;
-            println!(
+            log::info!(
                 "generated {}",
                 composer::output_path(kanata_config).display()
             );
@@ -205,7 +211,7 @@ fn generate_config_for(config: &config::Config) -> Result<()> {
             true,
             |_, _| Ok(()),
         )?;
-        println!("generated {}", generated_path.display());
+        log::info!("generated {}", generated_path.display());
     }
     Ok(())
 }
@@ -612,17 +618,34 @@ fn run() -> Result<()> {
         log::LevelFilter::Error
     } else {
         match args.verbose {
-            0 => log::LevelFilter::Warn,
-            1 => log::LevelFilter::Info,
-            _ => log::LevelFilter::Debug,
+            0 => log::LevelFilter::Info,
+            1 => log::LevelFilter::Debug,
+            _ => log::LevelFilter::Trace,
         }
     };
-    env_logger::Builder::new().filter_level(level).init();
+    let mut log_config = ConfigBuilder::new();
+    if let Err(error) = log_config.set_time_offset_to_local() {
+        eprintln!("WARNING: could not set log TZ to local: {error:?}");
+    }
+    log_config.set_time_format_custom(format_description!(
+        version = 2,
+        "[hour]:[minute]:[second].[subsecond digits:4]"
+    ));
+    CombinedLogger::init(vec![TermLogger::new(
+        level,
+        log_config.build(),
+        TerminalMode::Mixed,
+        ColorChoice::Auto,
+    )])
+    .expect("logger can init");
 
     let mut kanata = Kanata::new(args.port);
     match args.command {
         Some(AppCommand::Init) => init_config(&args.config.unwrap_or_else(default_config))?,
         Some(AppCommand::Generate) => generate_config(&args.config.unwrap_or_else(default_config))?,
+        Some(AppCommand::Doctor) => {
+            doctor::run(&args.config.unwrap_or_else(default_config), args.port)?;
+        }
         Some(AppCommand::Layers) => {
             println!("{}", serde_json::to_string(&kanata.layer_names()?)?);
         }
@@ -647,7 +670,7 @@ fn run() -> Result<()> {
             ensure_generated(loaded.config(), &mut generated)?;
             let composer_changed = ensure_composer_or_log(loaded.config());
             let initial_window = wm.active_window()?;
-            println!("kanman: watching window focus (press Ctrl+C to stop)");
+            log::info!("watching window focus (press Ctrl+C to stop)");
             let (tx, rx) = mpsc::channel::<AppEvent>();
             let listener_tx = tx.clone();
             let listener = std::thread::spawn(move || {
@@ -813,7 +836,7 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("kanman: {e:#}");
+        log::error!("{e:#}");
         std::process::exit(1);
     }
 }
@@ -935,6 +958,10 @@ mod tests {
             args.command,
             Some(AppCommand::Key { name, action }) if name == "caps" && action == "tap"
         ));
+
+        let args = Args::try_parse_from(["kanman", "doctor", "--port", "5829"]).unwrap();
+        assert_eq!(args.port.port(), 5829);
+        assert!(matches!(args.command, Some(AppCommand::Doctor)));
     }
 
     #[test]

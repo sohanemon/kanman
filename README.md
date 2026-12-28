@@ -62,7 +62,7 @@ Running `kanman` without a subcommand:
 5. Starts Kanata and waits for its TCP server.
 6. Watches window focus, config changes, and generated inputs.
 
-Use `kanman generate` when you only want to generate files without running Kanata.
+Use `kanman generate` when you only want to generate files without running Kanata. Run `kanman doctor` to check the config, generated files, service, Kanata runtime, and window detection without changing anything.
 
 ## Documentation
 

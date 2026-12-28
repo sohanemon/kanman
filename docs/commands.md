@@ -6,6 +6,7 @@ Usage: kanman [OPTIONS] [COMMAND]
 Commands:
   init                      Create a starter config without overwriting an existing config
   generate                  Generate key-override and composer config files
+  doctor                    Check config, generated files, service, runtime, and window detection
   layers                    List Kanata layers as JSON
   layer [NAME]              Show the current layer, or switch to NAME
   info                      Show details for the current layer
@@ -16,7 +17,7 @@ Commands:
 Options:
   -p, --port <PORT>         Kanata port or IP:PORT [default: 10000]
   -c, --config <PATH>       Config file [default: first existing supported XDG path]
-  -v, --verbose...          More logs (-v info, -vv debug)
+  -v, --verbose...          More logs (-v debug, -vv trace)
   -q, --quiet               Log errors only
   -V, --version             Print version
   -h, --help                Print help
@@ -54,6 +55,14 @@ kanman generate
 
 Generates `.kanman/composer.gen.kbd` and/or `.kanman/kanman.gen.kbd` without starting or stopping Kanata. Exits with an error when no key overrides or composer source are configured.
 
+## `doctor`
+
+```sh
+kanman doctor
+```
+
+Checks the Kanman TOML, Kanata source and generated config syntax, composer source, user-service state, Kanata TCP runtime, and focused-window detection. It does not generate files or change service/process state. Configuration and syntax errors exit nonzero; unavailable optional runtime checks are reported as warnings.
+
 ## Layer commands
 
 ```sh
@@ -86,7 +95,7 @@ Prints the focused window's class and title using the detected window manager. S
 ## Logging
 
 ```sh
-kanman -v              # info logs
-kanman -vv             # debug logs
+kanman -v              # debug logs
+kanman -vv             # trace logs
 kanman -q              # errors only
 ```

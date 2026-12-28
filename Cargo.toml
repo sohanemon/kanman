@@ -6,7 +6,8 @@ edition = "2021"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-env_logger = "0.11"
+simplelog = "0.12.2"
+time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
 kanata-tcp-protocol = "=1.1131.0"
 log = "0.4"
 notify = "9.0.1"

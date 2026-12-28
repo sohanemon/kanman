@@ -42,6 +42,10 @@ pub fn output_path(kanata_config: &Path) -> PathBuf {
     crate::kbd::generated_file(kanata_config, "composer.gen.kbd")
 }
 
+pub fn validate_source(input: &Path, composer: &ComposerConfig) -> Result<()> {
+    render(input, composer).map(|_| ())
+}
+
 pub fn generate(input: &Path, output: &Path, composer: &ComposerConfig) -> Result<Option<Update>> {
     let contents = render(input, composer)?;
     let previous = match std::fs::read(output) {
