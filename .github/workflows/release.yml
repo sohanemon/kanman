@@ -45,7 +45,7 @@ jobs:
           install -Dm755 target/release/kanman "${name}/kanman"
           tar -C "$name" -czf "${name}.tar.gz" kanman
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: kanman-${{ matrix.target }}.tar.gz
