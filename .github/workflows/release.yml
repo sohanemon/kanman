@@ -28,7 +28,8 @@ jobs:
           version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
           tag="${GITHUB_REF_NAME#v}"
           if [ "$version" != "$tag" ]; then
-            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version \
+              ${version}" >&2
             exit 1
           fi
 
@@ -53,6 +54,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -61,16 +66,16 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum ./*.tar.gz > SHA256SUMS
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release upload "$GITHUB_REF_NAME" ./dist/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* \
+            gh release create "$GITHUB_REF_NAME" ./dist/* \
               --title "$GITHUB_REF_NAME" \
               --generate-notes
           fi
