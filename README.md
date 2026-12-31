@@ -46,7 +46,6 @@ Linux x86_64 and aarch64 binaries are on [GitHub Releases](https://github.com/so
 
 ```sh
 kanman init
-$EDITOR ~/.config/kanata/kanman.toml
 kanman doctor
 ```
 
@@ -54,11 +53,11 @@ kanman doctor
 
 ```toml
 default_layer = "default"
-kanata_config = "~/.config/kanata/config.kbd"
 
 [[rules]]
 class = "^firefox$"
 layer = "web"
+on_enter = { cmd = "notify-send 'Browser focused'", virtual_key = ["browser-key", "Tap"] }
 ```
 
 Define `web` in your Kanata config.
