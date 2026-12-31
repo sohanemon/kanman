@@ -567,11 +567,7 @@ fn focus_window(
             }
         }
         let mut did_reload = false;
-        let layer_before_reload = if generated.is_some() || force_reload {
-            Some(kanata.current_layer_name()?)
-        } else {
-            None
-        };
+        let mut reloaded_layer = None;
         let active_layer = active_layer(config, &matched);
         let key_source_path = config
             .kanata_config
@@ -586,11 +582,13 @@ fn focus_window(
                 include_composer,
                 force_reload,
                 |file_reload, path| {
-                    if file_reload {
-                        kanata.reload_file(path)
+                    let layer = if file_reload {
+                        kanata.reload_file(path)?
                     } else {
-                        kanata.reload_current()
-                    }
+                        kanata.reload_current()?
+                    };
+                    reloaded_layer = Some(layer);
+                    Ok(())
                 },
             ) {
                 Ok(reloaded) => did_reload = reloaded,
@@ -599,16 +597,18 @@ fn focus_window(
                 }
             }
         } else if force_reload {
-            kanata.reload_file(
-                config
-                    .kanata_config
-                    .as_deref()
-                    .context("kanata_config is required to reload Kanata config")?,
-            )?;
+            reloaded_layer = Some(
+                kanata.reload_file(
+                    config
+                        .kanata_config
+                        .as_deref()
+                        .context("kanata_config is required to reload Kanata config")?,
+                )?,
+            );
             did_reload = true;
         }
         if did_reload {
-            if let Some(layer) = active_layer.or(layer_before_reload.as_deref()) {
+            if let Some(layer) = active_layer.or(reloaded_layer.as_deref()) {
                 kanata.change_layer(layer)?;
             }
             for index in &matched {
@@ -619,8 +619,10 @@ fn focus_window(
                 }
             }
         }
-        if let Some(layer) = active_layer {
-            kanata.change_layer(layer)?;
+        if !did_reload {
+            if let Some(layer) = active_layer {
+                kanata.change_layer(layer)?;
+            }
         }
         for index in entered {
             if let Some(actions) = &config.rules[index].on_enter {

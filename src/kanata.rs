@@ -5,10 +5,68 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
+const RELOAD_NOTIFICATION_GRACE: Duration = Duration::from_millis(100);
+
 pub struct Kanata {
     addr: SocketAddr,
     stream: Option<TcpStream>,
     buf: Vec<u8>,
+}
+
+struct ReloadTracker {
+    layer_after_key_release: String,
+    config_reloaded: bool,
+    post_reload_layer_seen: bool,
+    reload_result_received: bool,
+}
+
+impl ReloadTracker {
+    fn new(layer: String) -> Self {
+        Self {
+            layer_after_key_release: layer,
+            config_reloaded: false,
+            post_reload_layer_seen: false,
+            reload_result_received: false,
+        }
+    }
+
+    fn observe(&mut self, message: ServerMessage) -> Result<()> {
+        match message {
+            ServerMessage::Error { msg } => bail!("kanata reload error: {msg}"),
+            ServerMessage::LayerChange { new } => {
+                if self.config_reloaded {
+                    self.post_reload_layer_seen = true;
+                } else {
+                    self.layer_after_key_release = new;
+                }
+            }
+            ServerMessage::ConfigFileReload { .. } => self.config_reloaded = true,
+            ServerMessage::ReloadResult {
+                ok: true,
+                timeout_ms: None,
+            } => self.reload_result_received = true,
+            ServerMessage::ReloadResult {
+                ok: true,
+                timeout_ms: Some(timeout_ms),
+            } => bail!(
+                "kanata reload did not finish within {timeout_ms}ms (completion not confirmed)"
+            ),
+            ServerMessage::ReloadResult {
+                ok: false,
+                timeout_ms,
+            } => bail!("kanata reload failed (timeout_ms={timeout_ms:?})"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.config_reloaded && self.post_reload_layer_seen && self.reload_result_received
+    }
+
+    fn reload_result_received(&self) -> bool {
+        self.reload_result_received
+    }
 }
 
 impl Kanata {
@@ -115,9 +173,20 @@ impl Kanata {
         }
     }
 
-    fn reload(&mut self, command: ClientMessage) -> Result<()> {
-        self.send(command)?;
+    fn send_preserving_events(&mut self, msg: ClientMessage) -> Result<()> {
+        let msg = serde_json::to_string(&msg)?;
+        log::debug!("-> {msg}");
+        let mut line = msg.into_bytes();
+        line.push(b'\n');
+        self.stream()?.write_all(&line)?;
+        Ok(())
+    }
+
+    fn reload(&mut self, command: ClientMessage) -> Result<String> {
+        let mut reload = ReloadTracker::new(self.current_layer_name()?);
+        self.send_preserving_events(command)?;
         let deadline = Instant::now() + Duration::from_secs(12);
+        let mut notification_deadline = None;
         loop {
             while let Some(i) = self.buf.iter().position(|&byte| byte == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=i).collect();
@@ -130,19 +199,24 @@ impl Kanata {
                 let Ok(parsed) = serde_json::from_slice::<ServerMessage>(&line) else {
                     continue;
                 };
-                match parsed {
-                    ServerMessage::Error { msg } => bail!("kanata reload error: {msg}"),
-                    ServerMessage::ReloadResult { ok: true, .. } => return Ok(()),
-                    ServerMessage::ReloadResult {
-                        ok: false,
-                        timeout_ms,
-                    } => bail!("kanata reload failed (timeout_ms={timeout_ms:?})"),
-                    _ => {}
+                reload.observe(parsed)?;
+                if reload.is_complete() {
+                    return Ok(reload.layer_after_key_release);
+                }
+                if reload.reload_result_received() && notification_deadline.is_none() {
+                    notification_deadline = Some(Instant::now() + RELOAD_NOTIFICATION_GRACE);
                 }
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let read_deadline = notification_deadline.map_or(deadline, |grace| grace.min(deadline));
+            let left = read_deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                bail!("timed out waiting for kanata ReloadResult");
+                if reload.reload_result_received() {
+                    log::warn!(
+                        "kanata reload succeeded without complete layer notifications; querying current layer"
+                    );
+                    return self.current_layer_name();
+                }
+                bail!("timed out waiting for kanata reload to finish");
             }
             let stream = self.stream()?;
             stream.set_read_timeout(Some(left))?;
@@ -160,7 +234,7 @@ impl Kanata {
         }
     }
 
-    pub fn reload_file(&mut self, path: &std::path::Path) -> Result<()> {
+    pub fn reload_file(&mut self, path: &std::path::Path) -> Result<String> {
         self.reload(ClientMessage::ReloadFile {
             path: path.to_string_lossy().into_owned(),
             wait: Some(true),
@@ -168,7 +242,7 @@ impl Kanata {
         })
     }
 
-    pub fn reload_current(&mut self) -> Result<()> {
+    pub fn reload_current(&mut self) -> Result<String> {
         self.reload(ClientMessage::Reload {
             wait: Some(true),
             timeout_ms: Some(10_000),
@@ -244,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_waits_for_reload_result_after_async_pushes() {
+    fn reload_returns_layer_after_key_release_before_config_reload() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -252,27 +326,60 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            let command: ClientMessage = serde_json::from_str(&line).unwrap();
             assert!(matches!(
-                command,
+                serde_json::from_str::<ClientMessage>(&line).unwrap(),
+                ClientMessage::RequestCurrentLayerName {}
+            ));
+            let mut stream = stream;
+            stream
+                .write_all(
+                    &ServerMessage::CurrentLayerName {
+                        name: "grv_layer".into(),
+                    }
+                    .as_bytes(),
+                )
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<ClientMessage>(&line).unwrap(),
                 ClientMessage::Reload {
                     wait: Some(true),
                     ..
                 }
             ));
-            let mut stream = stream;
-            stream.write_all(
-                b"{\"status\":\"Ok\"}\n{\"LayerChange\":{\"new\":\"base\"}}\n{\"ReloadResult\":{\"ok\":true}}\n",
-            )
-            .unwrap();
+            stream
+                .write_all(
+                    &[
+                        ServerMessage::ReloadResult {
+                            ok: true,
+                            timeout_ms: None,
+                        }
+                        .as_bytes(),
+                        ServerMessage::LayerChange {
+                            new: "default".into(),
+                        }
+                        .as_bytes(),
+                        ServerMessage::ConfigFileReload {
+                            new: "/tmp/config.kbd".into(),
+                        }
+                        .as_bytes(),
+                        ServerMessage::LayerChange {
+                            new: "new_config_default".into(),
+                        }
+                        .as_bytes(),
+                    ]
+                    .concat(),
+                )
+                .unwrap();
         });
         let mut kanata = Kanata::new(addr);
-        kanata.reload_current().unwrap();
+        assert_eq!(kanata.reload_current().unwrap(), "default");
         server.join().unwrap();
     }
 
     #[test]
-    fn reload_file_sends_path_and_waits_for_result() {
+    fn reload_file_sends_path_and_preserves_current_layer() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -280,24 +387,141 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            let command: ClientMessage = serde_json::from_str(&line).unwrap();
             assert!(matches!(
-                command,
+                serde_json::from_str::<ClientMessage>(&line).unwrap(),
+                ClientMessage::RequestCurrentLayerName {}
+            ));
+            let mut stream = stream;
+            stream
+                .write_all(
+                    &ServerMessage::CurrentLayerName {
+                        name: "vim_layer".into(),
+                    }
+                    .as_bytes(),
+                )
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<ClientMessage>(&line).unwrap(),
                 ClientMessage::ReloadFile {
                     path,
                     wait: Some(true),
                     ..
                 } if path == "/tmp/kanman.gen.kbd"
             ));
-            let mut stream = stream;
             stream
-                .write_all(b"{\"ReloadResult\":{\"ok\":true}}\n")
+                .write_all(
+                    &[
+                        ServerMessage::ConfigFileReload {
+                            new: "/tmp/kanman.gen.kbd".into(),
+                        }
+                        .as_bytes(),
+                        ServerMessage::LayerChange {
+                            new: "kanata_default".into(),
+                        }
+                        .as_bytes(),
+                        ServerMessage::ReloadResult {
+                            ok: true,
+                            timeout_ms: None,
+                        }
+                        .as_bytes(),
+                    ]
+                    .concat(),
+                )
                 .unwrap();
         });
         let mut kanata = Kanata::new(addr);
-        kanata
-            .reload_file(std::path::Path::new("/tmp/kanman.gen.kbd"))
-            .unwrap();
+        assert_eq!(
+            kanata
+                .reload_file(std::path::Path::new("/tmp/kanman.gen.kbd"))
+                .unwrap(),
+            "vim_layer"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn successful_reload_without_notifications_falls_back_to_current_layer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut stream = stream;
+            stream
+                .write_all(
+                    &ServerMessage::CurrentLayerName {
+                        name: "grv_layer".into(),
+                    }
+                    .as_bytes(),
+                )
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("Reload"));
+            stream
+                .write_all(
+                    &ServerMessage::ReloadResult {
+                        ok: true,
+                        timeout_ms: None,
+                    }
+                    .as_bytes(),
+                )
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("RequestCurrentLayerName"));
+            stream
+                .write_all(
+                    &ServerMessage::CurrentLayerName {
+                        name: "default".into(),
+                    }
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let mut kanata = Kanata::new(addr);
+        assert_eq!(kanata.reload_current().unwrap(), "default");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reload_timed_out_result_is_not_treated_as_complete() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut stream = stream;
+            stream
+                .write_all(
+                    &ServerMessage::CurrentLayerName {
+                        name: "default".into(),
+                    }
+                    .as_bytes(),
+                )
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("Reload"));
+            stream
+                .write_all(
+                    &ServerMessage::ReloadResult {
+                        ok: true,
+                        timeout_ms: Some(10_000),
+                    }
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let mut kanata = Kanata::new(addr);
+        let error = kanata.reload_current().unwrap_err();
+        assert!(error.to_string().contains("completion not confirmed"));
         server.join().unwrap();
     }
 
