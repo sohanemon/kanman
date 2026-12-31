@@ -35,7 +35,7 @@ enum AppCommand {
     Layer { name: Option<String> },
     /// Show details for the current layer.
     Info,
-    /// Trigger a Kanata fake key.
+    /// Trigger a Kanata virtual key.
     Key {
         name: String,
         #[arg(default_value = "tap")]
@@ -614,7 +614,7 @@ fn focus_window(
             for index in &matched {
                 if !entered.contains(index) {
                     if let Some(actions) = &config.rules[*index].on_enter {
-                        reapply_held_fake_key(actions, kanata)?;
+                        reapply_held_virtual_key(actions, kanata)?;
                     }
                 }
             }
@@ -659,8 +659,8 @@ fn key_config_paths(
     paths
 }
 
-fn reapply_held_fake_key(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
-    let Some((name, action)) = &actions.fake_key else {
+fn reapply_held_virtual_key(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
+    let Some((name, action)) = &actions.virtual_key else {
         return Ok(());
     };
     let parsed = config::action(action)?;
@@ -669,7 +669,7 @@ fn reapply_held_fake_key(actions: &config::Actions, kanata: &mut Kanata) -> Resu
         kanata_tcp_protocol::FakeKeyActionMessage::Press
             | kanata_tcp_protocol::FakeKeyActionMessage::Toggle
     ) {
-        kanata.fake_key(name, parsed)?;
+        kanata.virtual_key(name, parsed)?;
     }
     Ok(())
 }
@@ -678,8 +678,8 @@ fn run_actions(actions: &config::Actions, kanata: &mut Kanata) -> Result<()> {
     if let Some(cmd) = &actions.cmd {
         run_cmd(cmd.clone());
     }
-    if let Some((name, action)) = &actions.fake_key {
-        kanata.fake_key(name, config::action(action)?)?;
+    if let Some((name, action)) = &actions.virtual_key {
+        kanata.virtual_key(name, config::action(action)?)?;
     }
     Ok(())
 }
@@ -840,7 +840,7 @@ fn run() -> Result<()> {
         Some(AppCommand::Layer { name: None }) => println!("{}", kanata.current_layer_name()?),
         Some(AppCommand::Info) => println!("{}", kanata.current_layer_info()?),
         Some(AppCommand::Key { name, action }) => {
-            kanata.fake_key(&name, config::action(&action)?)?;
+            kanata.virtual_key(&name, config::action(&action)?)?;
         }
         Some(AppCommand::Window { delay }) => {
             std::thread::sleep(Duration::from_secs(delay.unwrap_or_default()));

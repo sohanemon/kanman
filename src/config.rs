@@ -55,7 +55,7 @@ struct RawRule {
 #[serde(deny_unknown_fields)]
 pub struct Actions {
     pub cmd: Option<String>,
-    pub fake_key: Option<(String, String)>,
+    pub virtual_key: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,8 +224,8 @@ fn rule(r: RawRule, layers: &[String]) -> Result<Rule> {
 }
 
 fn validate_actions(actions: &Actions) -> Result<()> {
-    if actions.cmd.is_none() && actions.fake_key.is_none() {
-        bail!("action block must define cmd or fake_key");
+    if actions.cmd.is_none() && actions.virtual_key.is_none() {
+        bail!("action block must define cmd or virtual_key");
     }
     if actions
         .cmd
@@ -234,9 +234,9 @@ fn validate_actions(actions: &Actions) -> Result<()> {
     {
         bail!("command must not be blank");
     }
-    if let Some((name, action_name)) = &actions.fake_key {
+    if let Some((name, action_name)) = &actions.virtual_key {
         if name.trim().is_empty() {
-            bail!("fake key name must not be blank");
+            bail!("virtual key name must not be blank");
         }
         action(action_name)?;
     }
@@ -471,7 +471,7 @@ leaders = ["d scln", "S-scln"]
                 class = "fire"
                 layer = "web"
                 on_enter = { cmd = "notify-send focused" }
-                on_leave = { fake_key = ["browser-key", "release"] }
+                on_leave = { virtual_key = ["browser-key", "release"] }
 
             "#,
             &layers,
@@ -493,7 +493,7 @@ leaders = ["d scln", "S-scln"]
                 .on_leave
                 .as_ref()
                 .unwrap()
-                .fake_key
+                .virtual_key
                 .as_ref()
                 .unwrap()
                 .1,
@@ -508,7 +508,7 @@ leaders = ["d scln", "S-scln"]
             "[[rules]]\non_enter = {}\n",
             "[[rules]]\non_enter = { cmd = \"\" }\n",
             "[[rules]]\ncmd = \"legacy command\"\n",
-            "[[rules]]\nfake_key = [\"key\", \"tap\"]\n",
+            "[[rules]]\non_enter = { fake_key = [\"key\", \"tap\"] }\n",
             "[[rules]]\nset_mouse = [0, 0]\n",
         ] {
             assert!(parse(bad, &layers).is_err(), "{bad}");
