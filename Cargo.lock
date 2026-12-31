@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "kanman"
-version = "1.2.4"
+version = "1.2.6"
 dependencies = [
  "anyhow",
  "clap",
