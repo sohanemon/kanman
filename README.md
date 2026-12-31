@@ -28,6 +28,8 @@ cargo install --git https://github.com/sohanemon/kanman.git --locked
 
 From a checkout, use `mise run install`. Kanata must be installed separately; add `~/.cargo/bin` to `PATH` if needed.
 
+Linux x86_64 and aarch64 binaries are on [GitHub Releases](https://github.com/sohanemon/kanman/releases). Push a `vX.Y.Z` tag that matches the `Cargo.toml` version to publish one.
+
 ## Quick start
 
 ```sh

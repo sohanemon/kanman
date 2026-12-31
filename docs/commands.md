@@ -10,7 +10,7 @@ Commands:
   layers                    List Kanata layers as JSON
   layer [NAME]              Show the current layer, or switch to NAME
   info                      Show details for the current layer
-  key <NAME> [ACTION]       Trigger a Kanata fake key [default: tap]
+  key <NAME> [ACTION]       Trigger a Kanata virtual key [default: tap]
   window [--delay <SECONDS>] Show the focused window, optionally after a delay
   help                      Print help
 
@@ -76,10 +76,10 @@ kanman info            # JSON details for current layer
 
 These commands talk to a running Kanata TCP server. `--port` selects its port or address.
 
-## Fake keys
+## Virtual keys
 
 ```sh
-kanman key caps        # tap fake key `caps`
+kanman key caps        # tap virtual key `caps`
 kanman key caps press  # Press, Release, Tap, or Toggle
 ```
 

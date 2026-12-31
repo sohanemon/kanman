@@ -56,7 +56,7 @@ Kanman does not create a separate include with only the changed keys. That would
 - The new generated root and include copies are written, then Kanata is asked to reload.
 - If generation fails or Kanata rejects the reload, Kanman logs the error and restores the previous generated file and include directory.
 - After a successful reload, Kanman cleans up old generated include directories.
-- After a successful reload, Kanman reapplies the active rules' layer and any held `on_enter` fake keys.
+- After a successful reload, Kanman reapplies the active rules' layer and any held `on_enter` virtual keys.
 
 Example workflow:
 

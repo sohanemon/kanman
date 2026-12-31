@@ -15,8 +15,8 @@ on_enter = { cmd = "notify-send 'Waydroid focused'" }
 class = "^firefox$"
 title = ".*Mozilla Firefox"
 layer = "web"
-on_enter = { cmd = "notify-send 'Browser focused'", fake_key = ["browser-key", "Tap"] }
-on_leave = { fake_key = ["browser-key", "Release"] }
+on_enter = { cmd = "notify-send 'Browser focused'", virtual_key = ["browser-key", "Tap"] }
+on_leave = { virtual_key = ["browser-key", "Release"] }
 
 [[rules]]
 title = "^Terminal.*"
@@ -50,13 +50,13 @@ Layer names are validated against Kanata's known layers when available. Invalid 
 A rule's `on_enter` and `on_leave` tables support:
 
 ```toml
-on_enter = { cmd = "notify-send 'Entered'", fake_key = ["my-key", "Tap"] }
+on_enter = { cmd = "notify-send 'Entered'", virtual_key = ["my-key", "Tap"] }
 on_leave = { cmd = "notify-send 'Left'" }
 ```
 
 - `cmd` runs through `sh -c` in a background thread. Output is ignored; failures are logged.
-- `fake_key = ["name", "action"]` sends a Kanata fake-key action. `action` is case-insensitive and accepts `Press`, `Release`, `Tap`, or `Toggle`.
-- A table may contain both `cmd` and `fake_key`; at least one must be present.
+- `virtual_key = ["name", "action"]` triggers a Kanata virtual key defined with `defvirtualkeys`. `action` is case-insensitive and accepts `Press`, `Release`, `Tap`, or `Toggle`.
+- A table may contain both `cmd` and `virtual_key`; at least one must be present.
 
 Every rule has its own lifecycle. `on_enter` runs when that rule starts matching the focused window. `on_leave` runs when that rule stops matching. When several rules match, their `on_enter` and `on_leave` actions run in declaration order. A focus change that keeps the same matching rule set active does not trigger either action.
 

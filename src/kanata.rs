@@ -206,7 +206,7 @@ impl Kanata {
         Ok(())
     }
 
-    pub fn fake_key(&mut self, name: &str, action: FakeKeyActionMessage) -> Result<()> {
+    pub fn virtual_key(&mut self, name: &str, action: FakeKeyActionMessage) -> Result<()> {
         self.send(ClientMessage::ActOnFakeKey {
             name: name.into(),
             action,
