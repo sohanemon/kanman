@@ -23,6 +23,12 @@ Kanman runs [Kanata](https://github.com/jtroo/kanata) and switches layers for th
 ## Install
 
 ```sh
+mise use -g github:sohanemon/kanman
+```
+
+Or with Cargo:
+
+```sh
 cargo install --git https://github.com/sohanemon/kanman.git --locked
 ```
 
